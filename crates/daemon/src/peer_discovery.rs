@@ -2,10 +2,11 @@ use clipboard_history_core::blob::BlobStore;
 use clipboard_history_core::config::AppConfig;
 use clipboard_history_core::storage::SqliteRepository;
 use clipboard_history_core::sync::{
-    build_candidate_sync_addrs, clean_ip_address, format_peer_socket_addr, normalize_ip,
-    read_sync_message_with_pins, send_sync_message, split_host_and_port, SyncMessage,
+    build_candidate_sync_addrs, clean_ip_address, format_peer_socket_addr, is_public_pairing_pin,
+    is_virtual_interface, normalize_ip, read_sync_message_with_pins, send_sync_message,
+    split_host_and_port, SyncMessage,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -36,7 +37,7 @@ impl PeerTracker {
     }
 
     pub async fn trigger_scan(&self) {
-        self.scan_notify.notify_waiters();
+        self.scan_notify.notify_one();
     }
 
     pub async fn add_or_update(&self, address: String, device_name: String) -> bool {
@@ -76,6 +77,56 @@ impl PeerTracker {
         map.values()
             .map(|p| (p.address.clone(), p.device_name.clone()))
             .collect()
+    }
+
+    /// Returns `(device_name, address, last_seen_secs)` deduplicated by normalized IP
+    /// (preferring non-ephemeral listening ports and most recently seen entry).
+    pub async fn get_detailed_entries(&self) -> Vec<(String, String, u64)> {
+        let map = self.peers.read().await;
+        let mut by_ip: HashMap<String, (String, String, Instant, bool)> = HashMap::new();
+        for peer in map.values() {
+            let clean = clean_ip_address(&peer.address);
+            if clean.is_empty() {
+                continue;
+            }
+            let (_, port_opt) = split_host_and_port(&peer.address);
+            let is_listening = port_opt.is_some_and(|p| p == 54123 || p == 54124 || (p > 0 && p < 32768));
+            let replace = match by_ip.get(&clean) {
+                None => true,
+                Some((_, _, prev_seen, prev_listening)) => {
+                    (is_listening && !*prev_listening)
+                        || (is_listening == *prev_listening && peer.last_seen > *prev_seen)
+                }
+            };
+            if replace {
+                by_ip.insert(
+                    clean,
+                    (
+                        peer.device_name.clone(),
+                        peer.address.clone(),
+                        peer.last_seen,
+                        is_listening,
+                    ),
+                );
+            }
+        }
+        by_ip
+            .into_values()
+            .map(|(name, addr, seen, _)| (name, addr, seen.elapsed().as_secs()))
+            .collect()
+    }
+
+    pub async fn remove_by_clean_ip(&self, clean_ip: &str) {
+        let target = clean_ip_address(clean_ip);
+        if target.is_empty() {
+            return;
+        }
+        let mut map = self.peers.write().await;
+        map.retain(|addr, _| clean_ip_address(addr) != target);
+    }
+
+    pub async fn clear_all(&self) {
+        self.peers.write().await.clear();
     }
 
     pub async fn get_port_for_ip(&self, clean_ip: &str) -> Option<u16> {
@@ -159,11 +210,17 @@ pub fn get_broadcast_addresses(port: u16) -> Vec<SocketAddr> {
                 if !ifa.ifa_addr.is_null() && !ifa.ifa_ifu.is_null() {
                     let family = (*ifa.ifa_addr).sa_family as i32;
                     let flags = ifa.ifa_flags as i32;
-                    // IPv4, UP, BROADCAST, not LOOPBACK
+                    let if_name = if !ifa.ifa_name.is_null() {
+                        std::ffi::CStr::from_ptr(ifa.ifa_name).to_string_lossy()
+                    } else {
+                        std::borrow::Cow::Borrowed("")
+                    };
+                    // IPv4, UP, BROADCAST, not LOOPBACK, not virtual bridge/VPN
                     if family == libc::AF_INET
                         && (flags & libc::IFF_UP != 0)
                         && (flags & libc::IFF_BROADCAST != 0)
                         && (flags & libc::IFF_LOOPBACK == 0)
+                        && !is_virtual_interface(&if_name)
                     {
                         let sock_in = ifa.ifa_ifu as *const libc::sockaddr_in;
                         let ip_bytes = (*sock_in).sin_addr.s_addr.to_ne_bytes();
@@ -180,14 +237,14 @@ pub fn get_broadcast_addresses(port: u16) -> Vec<SocketAddr> {
         }
     }
 
-    // Also include any active ARP neighbors from /proc/net/arp on non-virtual interfaces
+    // Also include active ARP neighbors from /proc/net/arp on non-virtual interfaces
     if let Ok(content) = std::fs::read_to_string("/proc/net/arp") {
         for line in content.lines().skip(1) {
             let parts: Vec<&str> = line.split_whitespace().collect();
             if parts.len() >= 6 {
+                let arp_flags = parts[2];
                 let dev = parts[5];
-                if !dev.starts_with("docker") && !dev.starts_with("br-") && !dev.starts_with("veth")
-                {
+                if arp_flags != "0x0" && !is_virtual_interface(dev) {
                     if let Ok(ip) = parts[0].parse::<std::net::Ipv4Addr>() {
                         let sa = SocketAddr::from((ip, port));
                         if !targets.contains(&sa) {
@@ -200,6 +257,78 @@ pub fn get_broadcast_addresses(port: u16) -> Vec<SocketAddr> {
     }
 
     targets
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DiscoveryKind {
+    Beacon,
+    Ack,
+    Offline,
+}
+
+fn parse_discovery_packet(raw: &str) -> Option<(DiscoveryKind, String, Option<u16>, Option<String>)> {
+    let trimmed = raw.trim();
+    let (kind, is_v2, rest) = if let Some(r) = trimmed.strip_prefix("CH_BEACON:v2:") {
+        (DiscoveryKind::Beacon, true, r)
+    } else if let Some(r) = trimmed.strip_prefix("CH_ACK:v2:") {
+        (DiscoveryKind::Ack, true, r)
+    } else if let Some(r) = trimmed.strip_prefix("CH_OFFLINE:v2:") {
+        (DiscoveryKind::Offline, true, r)
+    } else if let Some(r) = trimmed.strip_prefix("CH_BEACON:v1:") {
+        (DiscoveryKind::Beacon, false, r)
+    } else {
+        let r = trimmed.strip_prefix("CH_ACK:v1:")?;
+        (DiscoveryKind::Ack, false, r)
+    };
+
+    if is_v2 {
+        // Tail is `:<port>:<instance_id>` so colons inside device_name are preserved safely
+        let mut iter = rest.rsplitn(3, ':');
+        let instance_id = iter.next()?.trim().to_string();
+        let port = iter.next()?.trim().parse::<u16>().ok();
+        let name = iter.next()?.trim().to_string();
+        if name.is_empty() {
+            return None;
+        }
+        Some((kind, name, port, Some(instance_id)))
+    } else {
+        let mut iter = rest.rsplitn(2, ':');
+        let port = iter.next()?.trim().parse::<u16>().ok();
+        let name = iter.next()?.trim().to_string();
+        if name.is_empty() {
+            return None;
+        }
+        Some((kind, name, port, None))
+    }
+}
+
+/// Sends a best-effort one-shot `CH_OFFLINE:v2` UDP notice before daemon shutdown
+/// so paired LAN devices immediately flip this host to Offline (without removing the pairing).
+pub async fn send_offline_beacon(device_name: &str, listen_port: u16, peer_addresses: &[String]) {
+    let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
+        return;
+    };
+    let _ = sock.set_broadcast(true);
+    let instance_id: u64 = rand::random();
+    let payload = format!("CH_OFFLINE:v2:{}:{}:{}", device_name, listen_port, instance_id);
+    let mut targets = get_broadcast_addresses(listen_port);
+    for peer in peer_addresses {
+        let (host, port_opt) = split_host_and_port(peer);
+        let clean_host = clean_ip_address(&host);
+        if clean_host.is_empty() {
+            continue;
+        }
+        let target_port = port_opt.unwrap_or(listen_port);
+        let addr_str = format_peer_socket_addr(&clean_host, target_port);
+        if let Ok(sa) = addr_str.parse::<SocketAddr>() {
+            if !targets.contains(&sa) {
+                targets.push(sa);
+            }
+        }
+    }
+    for target in targets {
+        let _ = sock.send_to(payload.as_bytes(), target).await;
+    }
 }
 
 pub fn get_local_ips() -> Vec<std::net::Ipv4Addr> {
@@ -216,22 +345,41 @@ pub async fn start_udp_discovery(
     crypto: Arc<clipboard_history_core::security::CryptoEngine>,
     echo_tracker: crate::sync_service::SyncedEchoTracker,
 ) {
-    let bind_addr = format!("0.0.0.0:{}", listen_port);
-    let socket = match UdpSocket::bind(&bind_addr).await {
+    let mut bound_addr = format!("0.0.0.0:{}", listen_port);
+    let socket = match UdpSocket::bind(&bound_addr).await {
         Ok(s) => {
             let _ = s.set_broadcast(true);
             Arc::new(s)
         }
         Err(e) => {
             warn!(
-                "Could not bind UDP discovery socket on {}: {}",
-                bind_addr, e
+                "Could not bind UDP discovery socket on {} ({}); trying fallback port",
+                bound_addr, e
             );
-            return;
+            let fallback_port = if listen_port == 54123 { 54124 } else { 0 };
+            let fallback_addr = format!("0.0.0.0:{}", fallback_port);
+            match UdpSocket::bind(&fallback_addr).await {
+                Ok(s) => {
+                    let _ = s.set_broadcast(true);
+                    bound_addr = fallback_addr;
+                    Arc::new(s)
+                }
+                Err(_) => match UdpSocket::bind("0.0.0.0:0").await {
+                    Ok(s) => {
+                        let _ = s.set_broadcast(true);
+                        bound_addr = "0.0.0.0:0".to_string();
+                        Arc::new(s)
+                    }
+                    Err(e2) => {
+                        warn!("Could not bind any UDP discovery socket: {}", e2);
+                        return;
+                    }
+                },
+            }
         }
     };
 
-    info!("P2P UDP Peer Discovery listening on {}", bind_addr);
+    info!("P2P UDP Peer Discovery listening on {}", bound_addr);
 
     let my_instance_id: u64 = rand::random();
     let my_instance_str = my_instance_id.to_string();
@@ -258,27 +406,37 @@ pub async fn start_udp_discovery(
             }
 
             let text = String::from_utf8_lossy(&buf[..len]);
-            let parts: Vec<&str> = text.trim().split(':').collect();
-
-            // Format: CH_BEACON:v2:<device_name>:<tcp_port>:<instance_id>
-            // or:     CH_ACK:v2:<device_name>:<tcp_port>:<instance_id>
-            // Legacy: CH_BEACON:v1:<device_name>:<tcp_port>
-            if parts.len() >= 4 && (parts[0] == "CH_BEACON" || parts[0] == "CH_ACK") {
-                // Drop if beacon is a broadcast loopback from ourselves
+            if let Some((kind, peer_dev_name, port_opt, instance_opt)) =
+                parse_discovery_packet(&text)
+            {
+                // Drop broadcast loopbacks from our own daemon instance (while allowing distinct
+                // local instances on different ports, such as isolated localhost E2E peers).
                 let normalized_src_ip = normalize_ip(src_addr.ip());
                 let is_from_own_ip = normalized_src_ip == "::1"
                     || local_ips
                         .iter()
                         .any(|ipv4| ipv4.to_string() == normalized_src_ip);
 
-                let matches_own_instance = parts.len() >= 5 && parts[4] == my_instance_filter;
+                let same_instance = match instance_opt.as_deref() {
+                    Some(id) => id == my_instance_filter.as_str(),
+                    None => is_from_own_ip,
+                };
+                let same_own_listener = is_from_own_ip && port_opt == Some(listen_port);
 
-                if is_from_own_ip || matches_own_instance {
+                if same_instance || same_own_listener {
                     continue;
                 }
 
-                let peer_dev_name = parts[2].trim().to_string();
-                let peer_port: u16 = parts[3].trim().parse().unwrap_or(listen_port);
+                if kind == DiscoveryKind::Offline {
+                    info!(
+                        "Received CH_OFFLINE notice from '{}' ({}); marking peer offline immediately",
+                        peer_dev_name, normalized_src_ip
+                    );
+                    recv_tracker.remove_by_clean_ip(&normalized_src_ip).await;
+                    continue;
+                }
+
+                let peer_port: u16 = port_opt.unwrap_or(listen_port);
                 let peer_tcp_addr = format_peer_socket_addr(&normalized_src_ip, peer_port);
 
                 let my_cfg = recv_cfg_arc.read().await.sync.clone();
@@ -298,7 +456,7 @@ pub async fn start_udp_discovery(
                     .await;
 
                 // Reply to BEACON with ACK so the other peer registers us immediately
-                if parts[0] == "CH_BEACON" {
+                if kind == DiscoveryKind::Beacon {
                     let ack = format!(
                         "CH_ACK:v2:{}:{}:{}",
                         my_cfg.device_name, my_cfg.listen_port, my_instance_filter
@@ -322,22 +480,26 @@ pub async fn start_udp_discovery(
                     let echo_tracker_clone = recv_echo_tracker.clone();
                     let target_addr = peer_tcp_addr.clone();
                     let cfg_arc_clone = recv_cfg_arc.clone();
+                    let tracker_sync = recv_tracker.clone();
 
                     tokio::spawn(async move {
                         let (enc_enabled, max_entries) = {
                             let cfg = cfg_arc_clone.read().await;
                             (cfg.security.encryption_enabled, cfg.general.max_entries)
                         };
-                        crate::sync_service::perform_mutual_history_sync(
+                        crate::sync_service::perform_mutual_history_sync_tracked(
                             &target_addr,
                             &pin,
                             &dev_name,
-                            repo_clone,
-                            blob_clone,
-                            crypto_clone,
-                            enc_enabled,
-                            max_entries,
-                            echo_tracker_clone,
+                            crate::sync_service::MutualSyncContext {
+                                repo: repo_clone,
+                                blob_store: blob_clone,
+                                crypto: crypto_clone,
+                                encryption_enabled: enc_enabled,
+                                max_entries,
+                                echo_tracker: echo_tracker_clone,
+                                cleanup: Some((cfg_arc_clone, tracker_sync)),
+                            },
                         )
                         .await;
                     });
@@ -356,6 +518,9 @@ pub async fn start_udp_discovery(
     let broadcast_crypto = crypto.clone();
     let broadcast_echo_tracker = echo_tracker.clone();
 
+    let in_flight_probes: Arc<tokio::sync::Mutex<HashSet<String>>> =
+        Arc::new(tokio::sync::Mutex::new(HashSet::new()));
+
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -373,13 +538,15 @@ pub async fn start_udp_discovery(
                 );
                 let mut targets = get_broadcast_addresses(listen_port);
 
-                // Add configured manual peer addresses as direct unicast UDP targets
+                // Add configured manual peer addresses as direct unicast UDP targets (preserving port)
                 for peer in &current.peer_addresses {
-                    let clean_host = clean_ip_address(peer);
+                    let (host, port_opt) = split_host_and_port(peer);
+                    let clean_host = clean_ip_address(&host);
                     if clean_host.is_empty() {
                         continue;
                     }
-                    let addr_str = format_peer_socket_addr(&clean_host, listen_port);
+                    let target_port = port_opt.unwrap_or(current.listen_port);
+                    let addr_str = format_peer_socket_addr(&clean_host, target_port);
                     if let Ok(sa) = addr_str.parse::<SocketAddr>() {
                         if !targets.contains(&sa) {
                             targets.push(sa);
@@ -407,8 +574,16 @@ pub async fn start_udp_discovery(
                         continue;
                     }
 
-                    let candidate_addrs = build_candidate_sync_addrs(peer, listen_port);
-                    let pin = current.pin_for_peer(peer, "");
+                    {
+                        let mut guard = in_flight_probes.lock().await;
+                        if !guard.insert(clean_host.clone()) {
+                            continue;
+                        }
+                    }
+
+                    let candidate_addrs = build_candidate_sync_addrs(peer, current.listen_port);
+                    let known_name = current.name_for_peer(peer).unwrap_or_default();
+                    let pin = current.pin_for_peer(peer, &known_name);
                     let default_pin = current.pairing_pin.clone();
                     let dev = current.device_name.clone();
                     let trk = send_tracker.clone();
@@ -418,8 +593,36 @@ pub async fn start_udp_discovery(
                     let echo_tracker_clone = broadcast_echo_tracker.clone();
                     let current_sync = current.clone();
                     let cfg_arc_clone = send_cfg_arc.clone();
+                    let in_flight_ref = Arc::clone(&in_flight_probes);
+                    let probe_key = clean_host.clone();
 
                     tokio::spawn(async move {
+                        struct ProbeGuard {
+                            set: Arc<tokio::sync::Mutex<HashSet<String>>>,
+                            key: String,
+                        }
+                        impl Drop for ProbeGuard {
+                            fn drop(&mut self) {
+                                let set = Arc::clone(&self.set);
+                                let key = std::mem::take(&mut self.key);
+                                let removed = if let Ok(mut guard) = set.try_lock() {
+                                    guard.remove(&key);
+                                    true
+                                } else {
+                                    false
+                                };
+                                if !removed {
+                                    tokio::spawn(async move {
+                                        set.lock().await.remove(&key);
+                                    });
+                                }
+                            }
+                        }
+                        let _probe_guard = ProbeGuard {
+                            set: in_flight_ref,
+                            key: probe_key,
+                        };
+
                         for peer_addr in candidate_addrs {
                             let connect_fut = tokio::net::TcpStream::connect(&peer_addr);
                             if let Ok(Ok(mut stream)) =
@@ -469,6 +672,7 @@ pub async fn start_udp_discovery(
                                         if is_new
                                             && current_sync.is_peer_trusted(&peer_addr, &peer_dev)
                                         {
+                                            let trk_sync = trk.clone();
                                             tokio::spawn(async move {
                                                 let (enc_enabled, max_entries) = {
                                                     let cfg = cfg_arc_clone.read().await;
@@ -477,16 +681,19 @@ pub async fn start_udp_discovery(
                                                         cfg.general.max_entries,
                                                     )
                                                 };
-                                                crate::sync_service::perform_mutual_history_sync(
+                                                crate::sync_service::perform_mutual_history_sync_tracked(
                                                     &peer_addr,
                                                     &matched_pin,
                                                     &dev,
-                                                    repo_clone,
-                                                    blob_clone,
-                                                    crypto_clone,
-                                                    enc_enabled,
-                                                    max_entries,
-                                                    echo_tracker_clone,
+                                                    crate::sync_service::MutualSyncContext {
+                                                        repo: repo_clone,
+                                                        blob_store: blob_clone,
+                                                        crypto: crypto_clone,
+                                                        encryption_enabled: enc_enabled,
+                                                        max_entries,
+                                                        echo_tracker: echo_tracker_clone,
+                                                        cleanup: Some((cfg_arc_clone, trk_sync)),
+                                                    },
                                                 )
                                                 .await;
                                             });
@@ -499,33 +706,20 @@ pub async fn start_udp_discovery(
                                             device_name: peer_dev,
                                             message,
                                         },
-                                        _,
-                                    ))) if message.contains("not paired") => {
+                                        matched_pin,
+                                    ))) if message.contains("not paired")
+                                        && !is_public_pairing_pin(&matched_pin) =>
+                                    {
                                         info!(
                                             "Peer at {} reported this device is not paired. Purging local pairing state.",
                                             peer_addr
                                         );
-                                        let clean_p = clean_ip_address(&peer_addr);
-                                        let mut cfg = cfg_arc_clone.write().await;
-                                        cfg.sync.trusted_peers.retain(|p| {
-                                            let cp = clean_ip_address(p);
-                                            p != &peer_addr
-                                                && (clean_p.is_empty() || cp != clean_p)
-                                                && (peer_dev.is_empty() || p != &peer_dev)
-                                        });
-                                        cfg.sync.peer_addresses.retain(|p| {
-                                            let cp = clean_ip_address(p);
-                                            p != &peer_addr && (clean_p.is_empty() || cp != clean_p)
-                                        });
-                                        if !clean_p.is_empty() {
-                                            cfg.sync.peer_pins.remove(&clean_p);
-                                        }
-                                        if !peer_dev.is_empty() {
-                                            cfg.sync.peer_pins.remove(&peer_dev);
-                                        }
-                                        let _ = cfg.save(AppConfig::config_path());
-                                        drop(cfg);
-                                        trk.remove_peer(&peer_addr).await;
+                                        crate::sync_service::purge_local_peer(
+                                            &cfg_arc_clone,
+                                            &trk,
+                                            &[peer_addr.clone(), peer_dev],
+                                        )
+                                        .await;
                                         break;
                                     }
                                     Ok(Err(e)) => {
@@ -546,9 +740,10 @@ pub async fn start_udp_discovery(
                         }
                     });
                 }
-
-                send_tracker.cleanup_stale(Duration::from_secs(30)).await;
             }
+
+            // Always evict stale peers even if sync was just disabled
+            send_tracker.cleanup_stale(Duration::from_secs(30)).await;
         }
     });
 }

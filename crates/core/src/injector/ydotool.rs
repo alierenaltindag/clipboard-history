@@ -11,6 +11,39 @@ impl YdotoolInjector {
     pub fn new() -> Self {
         Self
     }
+    fn has_live_ydotoold_socket_at(path: &std::path::Path) -> bool {
+        path.exists() && std::os::unix::net::UnixStream::connect(path).is_ok()
+    }
+
+    fn has_live_ydotoold_socket() -> bool {
+        if let Ok(custom) = std::env::var("YDOTOOL_SOCKET") {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                return Self::has_live_ydotoold_socket_at(std::path::Path::new(trimmed));
+            }
+        }
+
+        let mut candidates = Vec::new();
+        if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
+            let trimmed = runtime_dir.trim();
+            if !trimmed.is_empty() {
+                candidates.push(std::path::PathBuf::from(trimmed).join(".ydotool_socket"));
+            }
+        }
+        #[cfg(unix)]
+        {
+            let uid = unsafe { libc::getuid() };
+            candidates.push(std::path::PathBuf::from(format!(
+                "/run/user/{}/.ydotool_socket",
+                uid
+            )));
+        }
+        candidates.push(std::path::PathBuf::from("/tmp/.ydotool_socket"));
+
+        candidates
+            .into_iter()
+            .any(|p| Self::has_live_ydotoold_socket_at(&p))
+    }
 }
 
 impl Default for YdotoolInjector {
@@ -26,7 +59,7 @@ impl PasteInjector for YdotoolInjector {
     }
 
     fn is_available(&self) -> bool {
-        which::which("ydotool").is_ok()
+        which::which("ydotool").is_ok() && Self::has_live_ydotoold_socket()
     }
 
     async fn inject(&self) -> bool {
@@ -55,5 +88,29 @@ impl PasteInjector for YdotoolInjector {
                 false
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn test_ydotoold_socket_liveness_check() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dead_sock = dir.path().join("nonexistent.ydotool_socket");
+        assert!(!YdotoolInjector::has_live_ydotoold_socket_at(&dead_sock));
+
+        let regular_file = dir.path().join("stale.ydotool_socket");
+        std::fs::write(&regular_file, b"").expect("write stale file");
+        assert!(!YdotoolInjector::has_live_ydotoold_socket_at(
+            &regular_file
+        ));
+
+        let live_sock = dir.path().join("live.ydotool_socket");
+        let _listener =
+            std::os::unix::net::UnixListener::bind(&live_sock).expect("bind unix socket");
+        assert!(YdotoolInjector::has_live_ydotoold_socket_at(&live_sock));
     }
 }

@@ -13,6 +13,23 @@ use x11rb::protocol::xproto::{
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
+#[derive(Clone, Copy)]
+struct X11FetchAtoms {
+    root: u32,
+    root_depth: u8,
+    root_visual: u32,
+    selection_atom: u32,
+    targets_atom: u32,
+    utf8_atom: u32,
+    html_atom: u32,
+    png_atom: u32,
+    jpeg_atom: u32,
+    webp_atom: u32,
+    uri_list_atom: u32,
+    prop_atom: u32,
+    incr_atom: u32,
+}
+
 pub struct X11Watcher {
     capture_primary: bool,
 }
@@ -28,7 +45,7 @@ impl X11Watcher {
         Self { capture_primary }
     }
 
-    async fn read_target_data_with_incr(
+    fn read_target_data_with_incr(
         conn: &RustConnection,
         window: u32,
         selection_atom: u32,
@@ -78,7 +95,7 @@ impl X11Watcher {
                     return None;
                 }
                 Ok(Some(_)) => {}
-                Ok(None) => sleep(Duration::from_millis(5)).await,
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
                 Err(_) => return None,
             }
         }
@@ -118,7 +135,7 @@ impl X11Watcher {
                     }
                 }
                 Ok(Some(_)) => {}
-                Ok(None) => sleep(Duration::from_millis(5)).await,
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
                 Err(_) => return None,
             }
         }
@@ -130,36 +147,39 @@ impl X11Watcher {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn fetch_x11_content(
-        reader_conn: &RustConnection,
-        reader_win: u32,
-        selection_atom: u32,
-        targets_atom: u32,
-        utf8_atom: u32,
-        html_atom: u32,
-        png_atom: u32,
-        jpeg_atom: u32,
-        webp_atom: u32,
-        uri_list_atom: u32,
-        prop_atom: u32,
-        incr_atom: u32,
+    fn fetch_x11_content_sync(
+        display_name: Option<String>,
+        atoms: X11FetchAtoms,
         timestamp: u32,
         selection: SelectionTarget,
     ) -> Option<RawClipboardEvent> {
+        let (reader_conn, _) = RustConnection::connect(display_name.as_deref()).ok()?;
+        let reader_win = reader_conn.generate_id().ok()?;
+        let _ = reader_conn.create_window(
+            atoms.root_depth,
+            reader_win,
+            atoms.root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            atoms.root_visual,
+            &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+        );
+
         // Read available targets
         let mut mime_types = Vec::new();
         if let Some(target_bytes) = Self::read_target_data_with_incr(
-            reader_conn,
+            &reader_conn,
             reader_win,
-            selection_atom,
-            targets_atom,
-            prop_atom,
-            incr_atom,
+            atoms.selection_atom,
+            atoms.targets_atom,
+            atoms.prop_atom,
+            atoms.incr_atom,
             timestamp,
-        )
-        .await
-        {
+        ) {
             let atom_count = target_bytes.len() / 4;
             for i in 0..atom_count {
                 let chunk = &target_bytes[i * 4..(i + 1) * 4];
@@ -185,48 +205,42 @@ impl X11Watcher {
 
         if mime_types.iter().any(|m| m == "text/html") {
             if let Some(bytes) = Self::read_target_data_with_incr(
-                reader_conn,
+                &reader_conn,
                 reader_win,
-                selection_atom,
-                html_atom,
-                prop_atom,
-                incr_atom,
+                atoms.selection_atom,
+                atoms.html_atom,
+                atoms.prop_atom,
+                atoms.incr_atom,
                 timestamp,
-            )
-            .await
-            {
+            ) {
                 html = String::from_utf8(bytes).ok();
             }
         }
 
         if mime_types.iter().any(|m| m == "text/uri-list") {
             if let Some(bytes) = Self::read_target_data_with_incr(
-                reader_conn,
+                &reader_conn,
                 reader_win,
-                selection_atom,
-                uri_list_atom,
-                prop_atom,
-                incr_atom,
+                atoms.selection_atom,
+                atoms.uri_list_atom,
+                atoms.prop_atom,
+                atoms.incr_atom,
                 timestamp,
-            )
-            .await
-            {
+            ) {
                 text = String::from_utf8(bytes).ok();
             }
         }
 
         if text.is_none() {
             if let Some(bytes) = Self::read_target_data_with_incr(
-                reader_conn,
+                &reader_conn,
                 reader_win,
-                selection_atom,
-                utf8_atom,
-                prop_atom,
-                incr_atom,
+                atoms.selection_atom,
+                atoms.utf8_atom,
+                atoms.prop_atom,
+                atoms.incr_atom,
                 timestamp,
-            )
-            .await
-            {
+            ) {
                 text = String::from_utf8(bytes).ok();
             }
         }
@@ -234,31 +248,31 @@ impl X11Watcher {
         // Only fetch image/* when text is None
         if text.is_none() {
             let img_target = if mime_types.iter().any(|m| m == "image/png") {
-                Some(png_atom)
+                Some(atoms.png_atom)
             } else if mime_types.iter().any(|m| m == "image/webp") {
-                Some(webp_atom)
+                Some(atoms.webp_atom)
             } else if mime_types.iter().any(|m| m == "image/jpeg") {
-                Some(jpeg_atom)
+                Some(atoms.jpeg_atom)
             } else {
                 None
             };
 
             if let Some(target) = img_target {
                 if let Some(bytes) = Self::read_target_data_with_incr(
-                    reader_conn,
+                    &reader_conn,
                     reader_win,
-                    selection_atom,
+                    atoms.selection_atom,
                     target,
-                    prop_atom,
-                    incr_atom,
+                    atoms.prop_atom,
+                    atoms.incr_atom,
                     timestamp,
-                )
-                .await
-                {
+                ) {
                     image_data = Some(bytes);
                 }
             }
         }
+
+        let _ = reader_conn.destroy_window(reader_win);
 
         if text.is_some() || image_data.is_some() || !mime_types.is_empty() {
             Some(RawClipboardEvent {
@@ -273,6 +287,24 @@ impl X11Watcher {
             None
         }
     }
+
+    async fn fetch_x11_content_async(
+        display_name: Option<String>,
+        atoms: X11FetchAtoms,
+        timestamp: u32,
+        selection: SelectionTarget,
+    ) -> Option<RawClipboardEvent> {
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || {
+                Self::fetch_x11_content_sync(display_name, atoms, timestamp, selection)
+            }),
+        )
+        .await
+        .ok()
+        .and_then(|res| res.ok())
+        .flatten()
+    }
 }
 
 fn x11_err<E: std::fmt::Display>(e: E) -> CoreError {
@@ -285,11 +317,13 @@ impl ClipboardWatcher for X11Watcher {
         info!("Starting native X11 dual clipboard & primary watcher");
 
         loop {
-            let (conn, screen_num) = match RustConnection::connect(None) {
+            let display_name = clipboard_history_core::clipboard::resolved_env_var("DISPLAY");
+            let (conn, screen_num) = match RustConnection::connect(display_name.as_deref()) {
                 Ok(c) => c,
                 Err(e) => {
                     warn!("Failed to connect to X11 server: {}. Retrying in 2s...", e);
-                    clipboard_history_core::clipboard::ensure_display_environment();
+                    clipboard_history_core::clipboard::ensure_display_environment_async(false)
+                        .await;
                     sleep(Duration::from_secs(2)).await;
                     continue;
                 }
@@ -467,42 +501,32 @@ impl ClipboardWatcher for X11Watcher {
                             }
                             Some((SelectionTarget::Clipboard, ts)) => {
                                 sleep(Duration::from_millis(50)).await;
-                                if let Ok((reader_conn, _)) = RustConnection::connect(None) {
-                                    if let Ok(reader_win) = reader_conn.generate_id() {
-                                        let _ = reader_conn.create_window(
-                                            root_depth,
-                                            reader_win,
-                                            root,
-                                            0,
-                                            0,
-                                            1,
-                                            1,
-                                            0,
-                                            WindowClass::INPUT_OUTPUT,
-                                            root_visual,
-                                            &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
-                                        );
-
-                                        if let Some(event) = Self::fetch_x11_content(
-                                            &reader_conn,
-                                            reader_win,
-                                            clipboard_atom,
-                                            targets_atom,
-                                            utf8_atom,
-                                            html_atom,
-                                            png_atom,
-                                            jpeg_atom,
-                                            webp_atom,
-                                            uri_list_atom,
-                                            prop_atom,
-                                            incr_atom,
-                                            ts,
-                                            SelectionTarget::Clipboard,
-                                        ).await {
-                                            let _ = sender.send(event).await;
-                                        }
-                                        let _ = reader_conn.destroy_window(reader_win);
-                                    }
+                                let display_name =
+                                    clipboard_history_core::clipboard::resolved_env_var("DISPLAY");
+                                let atoms = X11FetchAtoms {
+                                    root,
+                                    root_depth,
+                                    root_visual,
+                                    selection_atom: clipboard_atom,
+                                    targets_atom,
+                                    utf8_atom,
+                                    html_atom,
+                                    png_atom,
+                                    jpeg_atom,
+                                    webp_atom,
+                                    uri_list_atom,
+                                    prop_atom,
+                                    incr_atom,
+                                };
+                                if let Some(event) = Self::fetch_x11_content_async(
+                                    display_name,
+                                    atoms,
+                                    ts,
+                                    SelectionTarget::Clipboard,
+                                )
+                                .await
+                                {
+                                    let _ = sender.send(event).await;
                                 }
                             }
                             None => break,
@@ -515,47 +539,37 @@ impl ClipboardWatcher for X11Watcher {
                         }
                     }, if primary_timer.is_some() => {
                         primary_timer = None;
-                        if let Ok((reader_conn, _)) = RustConnection::connect(None) {
-                            if let Ok(reader_win) = reader_conn.generate_id() {
-                                let _ = reader_conn.create_window(
-                                    root_depth,
-                                    reader_win,
-                                    root,
-                                    0,
-                                    0,
-                                    1,
-                                    1,
-                                    0,
-                                    WindowClass::INPUT_OUTPUT,
-                                    root_visual,
-                                    &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
-                                );
-
-                                if let Some(event) = Self::fetch_x11_content(
-                                    &reader_conn,
-                                    reader_win,
-                                    primary_atom,
-                                    targets_atom,
-                                    utf8_atom,
-                                    html_atom,
-                                    png_atom,
-                                    jpeg_atom,
-                                    webp_atom,
-                                    uri_list_atom,
-                                    prop_atom,
-                                    incr_atom,
-                                    primary_timestamp,
-                                    SelectionTarget::Primary,
-                                ).await {
-                                    if let Some(ref t) = event.text {
-                                        if t.trim().len() >= 2 {
-                                            let _ = sender.send(event).await;
-                                        }
-                                    } else if event.image_data.is_some() {
-                                        let _ = sender.send(event).await;
-                                    }
+                        let display_name =
+                            clipboard_history_core::clipboard::resolved_env_var("DISPLAY");
+                        let atoms = X11FetchAtoms {
+                            root,
+                            root_depth,
+                            root_visual,
+                            selection_atom: primary_atom,
+                            targets_atom,
+                            utf8_atom,
+                            html_atom,
+                            png_atom,
+                            jpeg_atom,
+                            webp_atom,
+                            uri_list_atom,
+                            prop_atom,
+                            incr_atom,
+                        };
+                        if let Some(event) = Self::fetch_x11_content_async(
+                            display_name,
+                            atoms,
+                            primary_timestamp,
+                            SelectionTarget::Primary,
+                        )
+                        .await
+                        {
+                            if let Some(ref t) = event.text {
+                                if t.trim().len() >= 2 {
+                                    let _ = sender.send(event).await;
                                 }
-                                let _ = reader_conn.destroy_window(reader_win);
+                            } else if event.image_data.is_some() {
+                                let _ = sender.send(event).await;
                             }
                         }
                     }

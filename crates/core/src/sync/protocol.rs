@@ -33,12 +33,18 @@ pub enum SyncMessage {
         origin_device: String,
         pairing_pin: String,
         request_id: String,
+        #[serde(default)]
+        listen_port: Option<u16>,
     },
     PairingResponse {
         request_id: String,
         accepted: bool,
         device_name: String,
         message: String,
+        #[serde(default)]
+        pairing_pin: Option<String>,
+        #[serde(default)]
+        listen_port: Option<u16>,
     },
     UnpairRequest {
         origin_device: String,

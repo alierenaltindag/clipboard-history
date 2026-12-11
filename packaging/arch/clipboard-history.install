@@ -1,0 +1,49 @@
+_notify_unpair_all() {
+    local cli_bin=""
+    local c
+    for c in /usr/bin/clipboard-history /usr/local/bin/clipboard-history; do
+        if [ -x "$c" ]; then
+            cli_bin="$c"
+            break
+        fi
+    done
+    [ -z "$cli_bin" ] && cli_bin="$(command -v clipboard-history 2>/dev/null || true)"
+    [ -n "$cli_bin" ] || return 0
+
+    local uid_dir uid user_name seen_users=""
+    for uid_dir in /run/user/*; do
+        [ -d "$uid_dir" ] || continue
+        uid="${uid_dir##*/}"
+        case "$uid" in
+            ''|*[!0-9]*) continue ;;
+        esac
+        [ "$uid" -eq 0 ] && continue
+        user_name="$(id -nu "$uid" 2>/dev/null || true)"
+        [ -n "$user_name" ] || continue
+        seen_users="$seen_users $user_name "
+        if command -v runuser >/dev/null 2>&1; then
+            timeout 5 runuser -u "$user_name" -- env XDG_RUNTIME_DIR="/run/user/$uid" "$cli_bin" sync unpair-all >/dev/null 2>&1 || true
+        else
+            timeout 5 su -s /bin/sh "$user_name" -c "XDG_RUNTIME_DIR='/run/user/$uid' '$cli_bin' sync unpair-all" >/dev/null 2>&1 || true
+        fi
+    done
+
+    local cfg_file home_dir
+    for cfg_file in /home/*/.config/clipboard-history/config.toml; do
+        [ -f "$cfg_file" ] || continue
+        home_dir="${cfg_file%/.config/clipboard-history/config.toml}"
+        user_name="${home_dir##*/}"
+        case "$seen_users" in
+            *" $user_name "*) continue ;;
+        esac
+        if command -v runuser >/dev/null 2>&1; then
+            timeout 5 runuser -u "$user_name" -- env HOME="$home_dir" "$cli_bin" sync unpair-all >/dev/null 2>&1 || true
+        else
+            timeout 5 su -s /bin/sh "$user_name" -c "HOME='$home_dir' '$cli_bin' sync unpair-all" >/dev/null 2>&1 || true
+        fi
+    done
+}
+
+pre_remove() {
+    _notify_unpair_all || true
+}

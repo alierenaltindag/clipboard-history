@@ -1,5 +1,5 @@
 Name:           clipboard-history
-Version:        1.2.13
+Version:        1.2.14
 Release:        1%{?dist}
 Summary:        High-performance Universal Clipboard History utility for Linux
 
@@ -50,6 +50,43 @@ install -m 644 packaging/desktop/clipboard-history.metainfo.xml $RPM_BUILD_ROOT%
 install -m 644 packaging/desktop/icons/clipboard-history.svg $RPM_BUILD_ROOT%{_datadir}/icons/hicolor/scalable/apps/
 cp -r packaging/desktop/icons/hicolor/* $RPM_BUILD_ROOT%{_datadir}/icons/hicolor/
 install -m 644 packaging/systemd/clipboard-history.service $RPM_BUILD_ROOT%{_userunitdir}/
+
+%preun
+if [ "$1" -eq 0 ]; then
+    CLI_BIN="%{_bindir}/clipboard-history"
+    if [ -x "$CLI_BIN" ]; then
+        SEEN_USERS=""
+        for uid_dir in /run/user/*; do
+            [ -d "$uid_dir" ] || continue
+            uid="${uid_dir##*/}"
+            case "$uid" in
+                ''|*[!0-9]*) continue ;;
+            esac
+            [ "$uid" -eq 0 ] && continue
+            user_name="$(id -nu "$uid" 2>/dev/null || true)"
+            [ -n "$user_name" ] || continue
+            SEEN_USERS="$SEEN_USERS $user_name "
+            if command -v runuser >/dev/null 2>&1; then
+                timeout 5 runuser -u "$user_name" -- env XDG_RUNTIME_DIR="/run/user/$uid" "$CLI_BIN" sync unpair-all >/dev/null 2>&1 || true
+            else
+                timeout 5 su -s /bin/sh "$user_name" -c "XDG_RUNTIME_DIR='/run/user/$uid' '$CLI_BIN' sync unpair-all" >/dev/null 2>&1 || true
+            fi
+        done
+        for cfg_file in /home/*/.config/clipboard-history/config.toml; do
+            [ -f "$cfg_file" ] || continue
+            home_dir="${cfg_file%/.config/clipboard-history/config.toml}"
+            user_name="${home_dir##*/}"
+            case "$SEEN_USERS" in
+                *" $user_name "*) continue ;;
+            esac
+            if command -v runuser >/dev/null 2>&1; then
+                timeout 5 runuser -u "$user_name" -- env HOME="$home_dir" "$CLI_BIN" sync unpair-all >/dev/null 2>&1 || true
+            else
+                timeout 5 su -s /bin/sh "$user_name" -c "HOME='$home_dir' '$CLI_BIN' sync unpair-all" >/dev/null 2>&1 || true
+            fi
+        done
+    fi
+fi
 
 %files
 %{_bindir}/clipboard-history

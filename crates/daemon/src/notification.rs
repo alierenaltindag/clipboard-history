@@ -87,8 +87,9 @@ async fn try_dbus_notification(
 
     let actions = vec!["accept", "Accept", "reject", "Decline"];
 
-    // Subscribe to ActionInvoked signal before sending notification to avoid race conditions
-    let mut signal_stream = proxy.receive_signal("ActionInvoked").await?;
+    // Subscribe to ActionInvoked and NotificationClosed signals before Notify to avoid races
+    let mut action_stream = proxy.receive_signal("ActionInvoked").await?;
+    let mut closed_stream = proxy.receive_signal("NotificationClosed").await?;
 
     let notif_id: u32 = proxy
         .call(
@@ -122,7 +123,7 @@ async fn try_dbus_notification(
                     debug!("D-Bus pairing notification timed out (id={})", notif_id);
                     break;
                 }
-                Some(msg) = signal_stream.next() => {
+                Some(msg) = action_stream.next() => {
                     if let Ok((id, action_key)) = msg.body().deserialize::<(u32, String)>() {
                         if id == notif_id {
                             info!("D-Bus notification action invoked: id={}, action={}", id, action_key);
@@ -133,6 +134,18 @@ async fn try_dbus_notification(
                                 }
                             }
                             close_notification(notif_id).await;
+                            break;
+                        }
+                    }
+                }
+                Some(msg) = closed_stream.next() => {
+                    if let Ok((id, _reason)) = msg.body().deserialize::<(u32, u32)>() {
+                        if id == notif_id {
+                            debug!("D-Bus pairing notification closed (id={}); allowing GUI dialog fallback", id);
+                            let mut map = pending_pairings.write().await;
+                            if let Some(item) = map.get_mut(&req_id) {
+                                item.info.desktop_notification_active = false;
+                            }
                             break;
                         }
                     }
@@ -149,24 +162,29 @@ async fn fallback_notify_send(body: &str, request_id: &str, pending_pairings: Pe
         return;
     }
 
-    let output = tokio::process::Command::new("notify-send")
-        .args([
-            "-a",
-            "Clipboard History",
-            "-i",
-            "network-wireless-symbolic",
-            "-u",
-            "critical",
-            "-A",
-            "accept=Accept",
-            "-A",
-            "reject=Decline",
-            "Clipboard Pairing Request",
-            body,
-        ])
-        .output()
+    let mut cmd = tokio::process::Command::new("notify-send");
+    cmd.args([
+        "-a",
+        "Clipboard History",
+        "-i",
+        "network-wireless-symbolic",
+        "-u",
+        "critical",
+        "-t",
+        "45000",
+        "-A",
+        "accept=Accept",
+        "-A",
+        "reject=Decline",
+        "Clipboard Pairing Request",
+        body,
+    ])
+    .kill_on_drop(true);
+
+    let output = tokio::time::timeout(Duration::from_secs(45), cmd.output())
         .await
-        .ok();
+        .ok()
+        .and_then(|r| r.ok());
 
     if let Some(out) = output {
         let action = String::from_utf8_lossy(&out.stdout).trim().to_string();

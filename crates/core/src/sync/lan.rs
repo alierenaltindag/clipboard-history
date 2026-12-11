@@ -111,8 +111,37 @@ impl LanCrypto {
     }
 }
 
+/// Returns true if a network interface name is a virtual/bridge/tunnel interface
+/// (Docker, libvirt, VPNs, containers) rather than a physical LAN adapter.
+pub fn is_virtual_interface(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower == "lo"
+        || lower.starts_with("docker")
+        || lower.starts_with("br-")
+        || lower.starts_with("veth")
+        || lower.starts_with("virbr")
+        || lower.starts_with("podman")
+        || lower.starts_with("cni")
+        || lower.starts_with("tailscale")
+        || lower.starts_with("zt")
+        || lower.starts_with("tun")
+        || lower.starts_with("wg")
+        || lower.starts_with("vboxnet")
+        || lower.starts_with("vmnet")
+        || lower.starts_with("incusbr")
+        || lower.starts_with("lxdbr")
+        || lower.starts_with("waydroid")
+}
+
+/// Returns true if the decryption PIN is empty/blank or the public pairing handshake secret (`CH_PAIRING_V1`).
+/// Clipboard entries, history sync, and clear commands must never be trusted under this key.
+pub fn is_public_pairing_pin(pin: &str) -> bool {
+    pin.trim().is_empty() || pin == "CH_PAIRING_V1"
+}
+
 pub fn get_local_ips() -> Vec<std::net::Ipv4Addr> {
-    let mut ips = vec![std::net::Ipv4Addr::new(127, 0, 0, 1)];
+    let mut primary_ips = Vec::new();
+    let mut fallback_ips = Vec::new();
     #[cfg(unix)]
     unsafe {
         let mut ifaddrs: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -126,14 +155,38 @@ pub fn get_local_ips() -> Vec<std::net::Ipv4Addr> {
                         let sock_in = ifa.ifa_addr as *const libc::sockaddr_in;
                         let ip_bytes = (*sock_in).sin_addr.s_addr.to_ne_bytes();
                         let ip = std::net::Ipv4Addr::from(ip_bytes);
-                        if !ips.contains(&ip) {
-                            ips.push(ip);
+                        let if_name = if !ifa.ifa_name.is_null() {
+                            std::ffi::CStr::from_ptr(ifa.ifa_name)
+                                .to_string_lossy()
+                                .into_owned()
+                        } else {
+                            String::new()
+                        };
+                        let is_up_running = (ifa.ifa_flags & (libc::IFF_UP as u32)) != 0
+                            && (ifa.ifa_flags & (libc::IFF_RUNNING as u32)) != 0;
+                        if !ip.is_loopback() && is_up_running && !is_virtual_interface(&if_name) {
+                            if !primary_ips.contains(&ip) {
+                                primary_ips.push(ip);
+                            }
+                        } else if !fallback_ips.contains(&ip) {
+                            fallback_ips.push(ip);
                         }
                     }
                 }
                 curr = ifa.ifa_next;
             }
             libc::freeifaddrs(ifaddrs);
+        }
+    }
+    let mut ips = vec![std::net::Ipv4Addr::new(127, 0, 0, 1)];
+    for ip in primary_ips {
+        if !ips.contains(&ip) {
+            ips.push(ip);
+        }
+    }
+    for ip in fallback_ips {
+        if !ips.contains(&ip) {
+            ips.push(ip);
         }
     }
     ips

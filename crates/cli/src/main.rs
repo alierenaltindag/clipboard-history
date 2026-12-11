@@ -154,6 +154,12 @@ enum Commands {
         target: String,
     },
 
+    #[command(about = "Manage LAN clipboard sync and device pairings")]
+    Sync {
+        #[command(subcommand)]
+        action: Option<SyncAction>,
+    },
+
     #[command(about = "Check for updates or install the latest release from GitHub")]
     Update {
         #[command(subcommand)]
@@ -183,8 +189,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Clear { all } => handle_clear(&socket_path, all).await,
         Commands::Pause => handle_pause(&socket_path).await,
         Commands::Resume => handle_resume(&socket_path).await,
-        Commands::Status => handle_status(&socket_path).await,
-        Commands::Daemon { action } => handle_daemon(action, &socket_path).await,
+        Commands::Status => {
+            if !handle_status(&socket_path).await {
+                std::process::exit(1);
+            }
+        }
+        Commands::Daemon { action } => {
+            if !handle_daemon(action, &socket_path).await {
+                std::process::exit(1);
+            }
+        }
         Commands::Add { text } => handle_add(&socket_path, text).await,
         Commands::Snippets { action } => handle_snippets(&socket_path, action).await,
         Commands::Ocr { id } => handle_ocr(&socket_path, id).await,
@@ -202,6 +216,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::BatchDelete { ids } => handle_batch_delete(&socket_path, ids).await,
         Commands::BatchPin { unpin, ids } => handle_batch_pin(&socket_path, unpin, ids).await,
         Commands::CleanUrl { target } => handle_clean_url(&socket_path, target).await,
+        Commands::Sync { action } => {
+            if !handle_sync(&socket_path, action).await {
+                std::process::exit(1);
+            }
+        }
         Commands::Update { action } => handle_update(action, &socket_path).await,
     }
 

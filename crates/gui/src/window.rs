@@ -1,10 +1,11 @@
 #![cfg(feature = "gtk")]
 
+use crate::focus_dismiss::{DismissAction, FocusDismissController};
 use crate::injector::InjectorCascade;
 use crate::list_row::EntryRow;
 use crate::search::{CategoryFilter, FuzzySearchEngine};
 use crate::transforms_dialog::{
-    show_transforms_popover, ActionCallback, EntryCallback, TransformsOptions,
+    show_transforms_popover, ActionCallback, EntryCallback, TransformsOptions, VoidCallback,
 };
 use clipboard_history_core::config::AppConfig;
 use clipboard_history_core::domain::{ClipboardEntry, EntryType};
@@ -14,13 +15,131 @@ use gdk4::Key;
 use gio::prelude::ActionMapExt;
 use gtk4::prelude::*;
 use gtk4::{
-    Box as GtkBox, Button, CheckButton, EventControllerKey, EventControllerMotion, GestureClick,
-    GestureDrag, Label, ListBox, ListBoxRow, Orientation, Popover, PropagationPhase,
-    ScrolledWindow, SearchEntry, Window, WindowHandle,
+    Box as GtkBox, Button, CheckButton, EventControllerFocus, EventControllerKey,
+    EventControllerMotion, GestureClick, GestureDrag, Label, ListBox, ListBoxRow, Orientation,
+    Popover, PropagationPhase, ScrolledWindow, SearchEntry, Window,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use tracing::info;
+
+#[derive(Clone, PartialEq, Eq)]
+struct RenderedListFingerprint {
+    entries: Vec<(String, bool, chrono::DateTime<chrono::Utc>)>,
+    pinned_collapsed: bool,
+    daemon_connected: bool,
+    filter: CategoryFilter,
+    query: String,
+    diff_marked_id: Option<String>,
+}
+
+fn find_visible_popover(root: &impl IsA<gtk4::Widget>) -> Option<Popover> {
+    let mut child = root.first_child();
+    while let Some(widget) = child {
+        if let Ok(pop) = widget.clone().downcast::<Popover>() {
+            if pop.is_visible() {
+                return Some(pop);
+            }
+        }
+        if let Some(found) = find_visible_popover(&widget) {
+            return Some(found);
+        }
+        child = widget.next_sibling();
+    }
+    None
+}
+
+fn find_actions_button(root: &impl IsA<gtk4::Widget>) -> Option<Button> {
+    let mut child = root.first_child();
+    while let Some(widget) = child {
+        if let Ok(btn) = widget.clone().downcast::<Button>() {
+            if btn.has_css_class("card-action-btn") {
+                return Some(btn);
+            }
+        }
+        if let Some(found) = find_actions_button(&widget) {
+            return Some(found);
+        }
+        child = widget.next_sibling();
+    }
+    None
+}
+
+fn has_visible_transient_modal(main_win: &Window) -> bool {
+    for widget in gtk4::Window::list_toplevels() {
+        if let Ok(w) = widget.downcast::<Window>() {
+            if &w != main_win && w.is_visible() && w.transient_for().as_ref() == Some(main_win) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn cancel_dismiss_timer(dismiss_timer: &Rc<RefCell<Option<glib::SourceId>>>) {
+    if let Some(src) = dismiss_timer.borrow_mut().take() {
+        src.remove();
+    }
+}
+
+fn schedule_dismiss_evaluation(
+    window: &Window,
+    focus_dismiss: &Rc<RefCell<FocusDismissController>>,
+    dismiss_timer: &Rc<RefCell<Option<glib::SourceId>>>,
+    seq: u64,
+    delay_ms: u64,
+) {
+    cancel_dismiss_timer(dismiss_timer);
+    let win_cb = window.clone();
+    let fd_cb = Rc::clone(focus_dismiss);
+    let dt_cb = Rc::clone(dismiss_timer);
+
+    let source_id =
+        glib::timeout_add_local_once(std::time::Duration::from_millis(delay_ms), move || {
+            *dt_cb.borrow_mut() = None;
+            let has_child_surface =
+                find_visible_popover(&win_cb).is_some() || has_visible_transient_modal(&win_cb);
+            let outcome = fd_cb.borrow_mut().evaluate_dismiss_timer(
+                seq,
+                win_cb.is_visible(),
+                win_cb.is_active(),
+                has_child_surface,
+            );
+            match outcome {
+                DismissAction::HideWindow => {
+                    win_cb.set_visible(false);
+                }
+                DismissAction::None
+                    if has_child_surface && win_cb.is_visible() && !win_cb.is_active() =>
+                {
+                    // Re-check periodically while an untracked child popover (e.g., SearchEntry GtkPopoverMenu)
+                    // or modal child dialog is open and parent window has lost active focus.
+                    schedule_dismiss_evaluation(&win_cb, &fd_cb, &dt_cb, seq, 150);
+                }
+                _ => {}
+            }
+        });
+    *dismiss_timer.borrow_mut() = Some(source_id);
+}
+
+fn apply_dismiss_action(
+    window: &Window,
+    focus_dismiss: &Rc<RefCell<FocusDismissController>>,
+    dismiss_timer: &Rc<RefCell<Option<glib::SourceId>>>,
+    action: DismissAction,
+) {
+    match action {
+        DismissAction::None => {}
+        DismissAction::CancelTimer => cancel_dismiss_timer(dismiss_timer),
+        DismissAction::ScheduleCheck { seq, delay_ms } => {
+            schedule_dismiss_evaluation(window, focus_dismiss, dismiss_timer, seq, delay_ms);
+        }
+        DismissAction::HideWindow => {
+            cancel_dismiss_timer(dismiss_timer);
+            window.set_visible(false);
+        }
+    }
+}
 
 #[cfg(feature = "gtk")]
 pub struct ClipboardWindow {
@@ -41,8 +160,10 @@ pub struct ClipboardWindow {
     daemon_connected: Rc<RefCell<bool>>,
     #[allow(dead_code)]
     toast_overlay: libadwaita::ToastOverlay,
-    presented_time: Rc<RefCell<std::time::Instant>>,
-    has_been_focused: Rc<RefCell<bool>>,
+    search_entry: SearchEntry,
+    focus_dismiss: Rc<RefCell<FocusDismissController>>,
+    dismiss_timer: Rc<RefCell<Option<glib::SourceId>>>,
+    refresh_in_flight: Rc<Cell<bool>>,
 }
 
 #[cfg(feature = "gtk")]
@@ -64,19 +185,29 @@ impl ClipboardWindow {
             .icon_name("clipboard-history")
             .default_width(init_width)
             .default_height(init_height)
+            .resizable(false)
             .hide_on_close(true)
             .decorated(false)
             .build();
         window.add_css_class("clipboard-window");
+        window.connect_realize(|w| {
+            Self::apply_x11_popup_hints(w);
+        });
+        window.connect_map(|w| {
+            Self::apply_x11_popup_hints(w);
+        });
 
         // Apply modern CSS styles
         crate::style::apply_application_styles();
 
+        let focus_dismiss = Rc::new(RefCell::new(FocusDismissController::new()));
+        let dismiss_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+        let refresh_in_flight = Rc::new(Cell::new(false));
+
         let main_box = GtkBox::new(Orientation::Vertical, 0);
         main_box.add_css_class("main-box");
 
-        // Header container wrapped in WindowHandle for native compositor window dragging
-        let window_handle = WindowHandle::new();
+        // Header container without WindowHandle (avoids compositor right-click titlebar window menus)
         let header_box = GtkBox::new(Orientation::Vertical, 0);
 
         // 1. Windows 11 Top Category Tabs Bar with Settings Button
@@ -115,7 +246,16 @@ impl ClipboardWindow {
 
         let win_for_settings = window.clone();
         let cfg_for_settings = Rc::clone(&config);
+        let fd_for_settings = Rc::clone(&focus_dismiss);
+        let dt_for_settings = Rc::clone(&dismiss_timer);
         settings_btn.connect_clicked(move |_| {
+            let action = fd_for_settings.borrow_mut().on_hide();
+            apply_dismiss_action(
+                &win_for_settings,
+                &fd_for_settings,
+                &dt_for_settings,
+                action,
+            );
             win_for_settings.set_visible(false);
             let cfg_cell = Rc::clone(&cfg_for_settings);
             glib::MainContext::default().spawn_local(async move {
@@ -145,8 +285,16 @@ impl ClipboardWindow {
 
         header_box.append(&subhead_box);
 
-        window_handle.set_child(Some(&header_box));
-        main_box.append(&window_handle);
+        // Claim header secondary/middle clicks in Capture phase so no native compositor menu opens
+        let header_rc_guard = GestureClick::new();
+        header_rc_guard.set_button(3);
+        header_rc_guard.set_propagation_phase(PropagationPhase::Capture);
+        header_rc_guard.connect_pressed(|gesture, _, _, _| {
+            gesture.set_state(gtk4::EventSequenceState::Claimed);
+        });
+        header_box.add_controller(header_rc_guard);
+
+        main_box.append(&header_box);
 
         // 3. Update notification banner (shown when a newer version is available)
         let update_banner = GtkBox::new(Orientation::Horizontal, 8);
@@ -264,104 +412,115 @@ impl ClipboardWindow {
             });
         }
 
-        // Track pointer and mouse interactions to prevent accidental auto-dismiss during dragging
-        let mouse_down_inside = Rc::new(RefCell::new(false));
-        let last_release_time = Rc::new(RefCell::new(std::time::Instant::now()));
-
-        let motion_controller = EventControllerMotion::new();
-        window.add_controller(motion_controller.clone());
-
+        // Track pointer interactions (all mouse buttons) & header drag cleanly via FocusDismissController
         let click_capture = GestureClick::new();
+        click_capture.set_button(0);
         click_capture.set_propagation_phase(PropagationPhase::Capture);
-        let md_press = Rc::clone(&mouse_down_inside);
+        let fd_press = Rc::clone(&focus_dismiss);
+        let dt_press = Rc::clone(&dismiss_timer);
+        let win_press = window.clone();
         click_capture.connect_pressed(move |_, _, _, _| {
-            *md_press.borrow_mut() = true;
+            let action = fd_press.borrow_mut().on_pointer_button_event(true);
+            apply_dismiss_action(&win_press, &fd_press, &dt_press, action);
         });
-        let md_release = Rc::clone(&mouse_down_inside);
-        let lr_release = Rc::clone(&last_release_time);
+        let fd_rel = Rc::clone(&focus_dismiss);
+        let dt_rel = Rc::clone(&dismiss_timer);
+        let win_rel = window.clone();
         click_capture.connect_released(move |_, _, _, _| {
-            *md_release.borrow_mut() = false;
-            *lr_release.borrow_mut() = std::time::Instant::now();
+            let action = fd_rel.borrow_mut().on_pointer_button_event(false);
+            apply_dismiss_action(&win_rel, &fd_rel, &dt_rel, action);
+        });
+        let fd_stop = Rc::clone(&focus_dismiss);
+        let dt_stop = Rc::clone(&dismiss_timer);
+        let win_stop = window.clone();
+        click_capture.connect_stopped(move |_| {
+            let action = fd_stop.borrow_mut().on_pointer_button_event(false);
+            apply_dismiss_action(&win_stop, &fd_stop, &dt_stop, action);
         });
         window.add_controller(click_capture);
 
-        let drag_capture = GestureDrag::new();
-        drag_capture.set_propagation_phase(PropagationPhase::Capture);
-        let md_drag_start = Rc::clone(&mouse_down_inside);
-        drag_capture.connect_drag_begin(move |_, _, _| {
-            *md_drag_start.borrow_mut() = true;
+        let drag_move = GestureDrag::new();
+        drag_move.set_button(1);
+        drag_move.set_propagation_phase(PropagationPhase::Bubble);
+        let native_move_started = Rc::new(RefCell::new(false));
+        let fd_drag_start = Rc::clone(&focus_dismiss);
+        let dt_drag_start = Rc::clone(&dismiss_timer);
+        let win_drag_start = window.clone();
+        let nm_start = Rc::clone(&native_move_started);
+        drag_move.connect_drag_begin(move |_, _, _| {
+            *nm_start.borrow_mut() = false;
+            let action = fd_drag_start.borrow_mut().on_drag_changed(true);
+            apply_dismiss_action(&win_drag_start, &fd_drag_start, &dt_drag_start, action);
         });
-        let md_drag_end = Rc::clone(&mouse_down_inside);
-        let lr_drag_end = Rc::clone(&last_release_time);
-        drag_capture.connect_drag_end(move |_, _, _| {
-            *md_drag_end.borrow_mut() = false;
-            *lr_drag_end.borrow_mut() = std::time::Instant::now();
-        });
-        header_box.add_controller(drag_capture);
-
-        let presented_time = Rc::new(RefCell::new(std::time::Instant::now()));
-        let has_been_focused = Rc::new(RefCell::new(false));
-
-        // Auto-dismiss popup on focus lost (only when clicked outside and after having gained focus)
-        let is_mouse_down = Rc::clone(&mouse_down_inside);
-        let last_release = Rc::clone(&last_release_time);
-        let motion_ctrl = motion_controller.clone();
-        let focused_tracker = Rc::clone(&has_been_focused);
-        let presented_tracker = Rc::clone(&presented_time);
-
-        window.connect_is_active_notify(move |w| {
-            if w.is_active() {
-                *focused_tracker.borrow_mut() = true;
-            } else {
-                // Ignore focus loss if window has never been focused by the compositor/user since presentation
-                if !*focused_tracker.borrow() {
-                    return;
-                }
-
-                // Minimum presentation grace period to prevent immediate dismiss on compositor focus race
-                if presented_tracker.borrow().elapsed() < std::time::Duration::from_millis(1500) {
-                    return;
-                }
-
-                let w_clone = w.clone();
-                let mouse_down_check = Rc::clone(&is_mouse_down);
-                let last_release_check = Rc::clone(&last_release);
-                let motion_check = motion_ctrl.clone();
-                let focused_check = Rc::clone(&focused_tracker);
-                let pres_check = Rc::clone(&presented_tracker);
-
-                glib::timeout_add_local_once(std::time::Duration::from_millis(400), move || {
-                    // Do not close if mouse button is held down (e.g. user is dragging window)
-                    if *mouse_down_check.borrow() {
-                        return;
-                    }
-                    // Grace period after release so compositor focus settles
-                    if last_release_check.borrow().elapsed() < std::time::Duration::from_millis(800)
-                    {
-                        return;
-                    }
-                    // Minimum presentation grace period
-                    if pres_check.borrow().elapsed() < std::time::Duration::from_millis(1500) {
-                        return;
-                    }
-                    // Do not close if pointer is still inside window bounds
-                    if motion_check.contains_pointer() {
-                        return;
-                    }
-                    // Truly clicked outside into another app after window was actively focused
-                    if !w_clone.is_active() && *focused_check.borrow() {
-                        w_clone.set_visible(false);
-                        *focused_check.borrow_mut() = false;
-                    }
-                });
+        let win_drag_upd = window.clone();
+        let nm_upd = Rc::clone(&native_move_started);
+        drag_move.connect_drag_update(move |gesture, ox, oy| {
+            if *nm_upd.borrow() || (ox.abs() <= 4.0 && oy.abs() <= 4.0) {
+                return;
             }
+            if let Some(surface) = win_drag_upd.surface() {
+                if let Ok(toplevel) = surface.downcast::<gdk4::Toplevel>() {
+                    if let Some(ev) = gesture.last_event(gesture.current_sequence().as_ref()) {
+                        if let Some(dev) = ev.device() {
+                            let (sx, sy) = ev.position().unwrap_or((0.0, 0.0));
+                            toplevel.begin_move(&dev, 1, sx, sy, ev.time());
+                            *nm_upd.borrow_mut() = true;
+                            gesture.set_state(gtk4::EventSequenceState::Claimed);
+                        }
+                    }
+                }
+            }
+        });
+        let fd_drag_end = Rc::clone(&focus_dismiss);
+        let dt_drag_end = Rc::clone(&dismiss_timer);
+        let win_drag_end = window.clone();
+        let nm_end = Rc::clone(&native_move_started);
+        drag_move.connect_drag_end(move |_, _, _| {
+            *nm_end.borrow_mut() = false;
+            let action = fd_drag_end.borrow_mut().on_drag_changed(false);
+            apply_dismiss_action(&win_drag_end, &fd_drag_end, &dt_drag_end, action);
+        });
+        let fd_drag_cancel = Rc::clone(&focus_dismiss);
+        let dt_drag_cancel = Rc::clone(&dismiss_timer);
+        let win_drag_cancel = window.clone();
+        let nm_cancel = Rc::clone(&native_move_started);
+        drag_move.connect_cancel(move |_, _| {
+            *nm_cancel.borrow_mut() = false;
+            let action = fd_drag_cancel.borrow_mut().on_drag_changed(false);
+            apply_dismiss_action(&win_drag_cancel, &fd_drag_cancel, &dt_drag_cancel, action);
+        });
+        header_box.add_controller(drag_move);
+
+        let fd_active = Rc::clone(&focus_dismiss);
+        let dt_active = Rc::clone(&dismiss_timer);
+        window.connect_is_active_notify(move |w| {
+            let action = fd_active.borrow_mut().on_active_changed(w.is_active());
+            apply_dismiss_action(w, &fd_active, &dt_active, action);
         });
 
         // 3. Compact Search Bar
         let search_entry = SearchEntry::new();
+        search_entry.set_search_delay(0);
         search_entry.add_css_class("compact-search-bar");
         search_entry.set_placeholder_text(Some("Search clipboard history..."));
+        let search_focus_ctrl = EventControllerFocus::new();
+        search_entry.add_controller(search_focus_ctrl.clone());
         main_box.append(&search_entry);
+
+        let fd_hide_notify = Rc::clone(&focus_dismiss);
+        let dt_hide_notify = Rc::clone(&dismiss_timer);
+        let se_hide_notify = search_entry.clone();
+        window.connect_hide(move |w| {
+            let action = fd_hide_notify.borrow_mut().on_hide();
+            apply_dismiss_action(w, &fd_hide_notify, &dt_hide_notify, action);
+            let w_idle = w.clone();
+            let se = se_hide_notify.clone();
+            glib::idle_add_local_once(move || {
+                if !w_idle.is_visible() && !se.text().is_empty() {
+                    se.set_text("");
+                }
+            });
+        });
 
         // View Stack: smooth crossfade between list of items and empty state
         let view_stack = gtk4::Stack::new();
@@ -420,6 +579,28 @@ impl ClipboardWindow {
             Rc::new(RefCell::new(None));
         let pinned_collapsed: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
         let refresh_holder: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+        let render_holder: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+        let last_rendered_fp: Rc<RefCell<Option<RenderedListFingerprint>>> =
+            Rc::new(RefCell::new(None));
+
+        let popover_on_opened: VoidCallback = {
+            let win_p = window.clone();
+            let fd_p = Rc::clone(&focus_dismiss);
+            let dt_p = Rc::clone(&dismiss_timer);
+            Rc::new(move || {
+                let action = fd_p.borrow_mut().on_popover_opened();
+                apply_dismiss_action(&win_p, &fd_p, &dt_p, action);
+            })
+        };
+        let popover_on_closed: VoidCallback = {
+            let win_p = window.clone();
+            let fd_p = Rc::clone(&focus_dismiss);
+            let dt_p = Rc::clone(&dismiss_timer);
+            Rc::new(move || {
+                let action = fd_p.borrow_mut().on_popover_closed();
+                apply_dismiss_action(&win_p, &fd_p, &dt_p, action);
+            })
+        };
 
         // Helper to update list rows
         let populate_rows = {
@@ -438,16 +619,43 @@ impl ClipboardWindow {
             let diff_marked_cell = Rc::clone(&diff_marked);
             let pinned_collapsed_clone = Rc::clone(&pinned_collapsed);
             let refresh_holder_clone = Rc::clone(&refresh_holder);
+            let render_holder_clone = Rc::clone(&render_holder);
+            let last_fp_clone = Rc::clone(&last_rendered_fp);
+            let fd_diag_cell = Rc::clone(&focus_dismiss);
+            let dt_diag_cell = Rc::clone(&dismiss_timer);
+            let pop_open_cb = Rc::clone(&popover_on_opened);
+            let pop_close_cb = Rc::clone(&popover_on_closed);
 
             Rc::new(move || {
+                let items = filtered_clone.borrow();
+                let is_collapsed_now = *pinned_collapsed_clone.borrow();
+                let daemon_ok_now = *daemon_conn_clone.borrow();
+                let cur_filter_now = *current_filter_clone.borrow();
+                let cur_query_now = current_query_clone.borrow().clone();
+
+                let fp = RenderedListFingerprint {
+                    entries: items
+                        .iter()
+                        .map(|e| (e.id.clone(), e.is_pinned, e.last_used_at))
+                        .collect(),
+                    pinned_collapsed: is_collapsed_now,
+                    daemon_connected: daemon_ok_now,
+                    filter: cur_filter_now,
+                    query: cur_query_now.clone(),
+                    diff_marked_id: diff_marked_cell.borrow().as_ref().map(|e| e.id.clone()),
+                };
+                if last_fp_clone.borrow().as_ref() == Some(&fp) {
+                    return;
+                }
+                *last_fp_clone.borrow_mut() = Some(fp);
+
                 // Clear existing
                 while let Some(child) = list_box_clone.first_child() {
                     list_box_clone.remove(&child);
                 }
 
-                let items = filtered_clone.borrow();
                 if items.is_empty() {
-                    if !*daemon_conn_clone.borrow() {
+                    if !daemon_ok_now {
                         empty_clone.set_icon_name(Some("network-error-symbolic"));
                         empty_clone.set_title("Clipboard Service Offline");
                         empty_clone.set_description(Some(
@@ -497,8 +705,20 @@ impl ClipboardWindow {
                         });
 
                         let win_ref = win_clone.clone();
+                        let fd_diag = Rc::clone(&fd_diag_cell);
+                        let dt_diag = Rc::clone(&dt_diag_cell);
                         troubleshoot_btn.connect_clicked(move |_| {
-                            crate::diagnostics_dialog::show_diagnostics_dialog(Some(&win_ref));
+                            let action = fd_diag.borrow_mut().on_modal_opened();
+                            apply_dismiss_action(&win_ref, &fd_diag, &dt_diag, action);
+                            let dlg =
+                                crate::diagnostics_dialog::show_diagnostics_dialog(Some(&win_ref));
+                            let w_c = win_ref.clone();
+                            let f_c = Rc::clone(&fd_diag);
+                            let d_c = Rc::clone(&dt_diag);
+                            dlg.connect_hide(move |_| {
+                                let act = f_c.borrow_mut().on_modal_closed();
+                                apply_dismiss_action(&w_c, &f_c, &d_c, act);
+                            });
                         });
 
                         btn_box.append(&start_btn);
@@ -596,13 +816,13 @@ impl ClipboardWindow {
                                 .cloned()
                         };
 
-                    let (pinned, unpinned): (Vec<_>, Vec<_>) =
-                        items.iter().cloned().partition(|e| e.is_pinned);
+                    let (pinned, unpinned): (Vec<&ClipboardEntry>, Vec<&ClipboardEntry>) =
+                        items.iter().partition(|e| e.is_pinned);
                     let mut first_selectable_row: Option<ListBoxRow> = None;
 
                     // 1. Pinned Section with Counter and Collapsible Toggle
                     if !pinned.is_empty() {
-                        let is_collapsed = *pinned_collapsed_clone.borrow();
+                        let is_collapsed = is_collapsed_now;
                         let chevron = if is_collapsed { "▸" } else { "▾" };
                         let pin_title = format!("📌 Pinned ({})  {}", pinned.len(), chevron);
 
@@ -615,7 +835,7 @@ impl ClipboardWindow {
                         }));
 
                         let collapse_toggle = Rc::clone(&pinned_collapsed_clone);
-                        let fn_rerender = Rc::clone(&refresh_holder_clone);
+                        let fn_rerender = Rc::clone(&render_holder_clone);
                         pin_header_btn.connect_clicked(move |_| {
                             let mut c = collapse_toggle.borrow_mut();
                             *c = !*c;
@@ -645,6 +865,8 @@ impl ClipboardWindow {
                                         on_del: del_fn.clone(),
                                         diff_target,
                                         on_mark_diff: Some(mark_fn.clone()),
+                                        on_popover_opened: Some(Rc::clone(&pop_open_cb)),
+                                        on_popover_closed: Some(Rc::clone(&pop_close_cb)),
                                     },
                                 );
                                 if first_selectable_row.is_none() {
@@ -682,6 +904,8 @@ impl ClipboardWindow {
                                     on_del: del_fn.clone(),
                                     diff_target,
                                     on_mark_diff: Some(mark_fn.clone()),
+                                    on_popover_opened: Some(Rc::clone(&pop_open_cb)),
+                                    on_popover_closed: Some(Rc::clone(&pop_close_cb)),
                                 },
                             );
                             if first_selectable_row.is_none() {
@@ -716,15 +940,19 @@ impl ClipboardWindow {
                 pop_fn();
             })
         };
+        *render_holder.borrow_mut() = Some(Rc::clone(&filter_and_render));
         let fetch_and_refresh: Rc<dyn Fn()> = {
             let entries_c = Rc::clone(&entries);
             let daemon_conn_c = Rc::clone(&daemon_connected);
             let fn_rf = Rc::clone(&filter_and_render);
+            let in_flight_c = Rc::clone(&refresh_in_flight);
             Rc::new(move || {
                 Self::refresh_entries_internal(
                     Rc::clone(&entries_c),
                     Rc::clone(&daemon_conn_c),
                     Rc::clone(&fn_rf),
+                    Rc::clone(&in_flight_c),
+                    false,
                 );
             })
         };
@@ -931,8 +1159,30 @@ impl ClipboardWindow {
             });
         }
 
-        // Search entry live typing with 100ms debounce and universal full-history IPC search
+        // Search entry: zero-latency local filtering + single 60ms debounced full-history IPC search
         let debounce_source: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+
+        let apply_local_search: Rc<dyn Fn(&str)> = {
+            let entries_clone = Rc::clone(&entries);
+            let filtered_clone = Rc::clone(&filtered_entries);
+            let current_filter_clone = Rc::clone(&current_filter);
+            let current_query_clone = Rc::clone(&current_query);
+            let pop_fn = Rc::clone(&populate_rows);
+            let seq_clone = Rc::clone(&search_seq);
+
+            Rc::new(move |query_text: &str| {
+                let trimmed = query_text.trim().to_string();
+                *current_query_clone.borrow_mut() = trimmed.clone();
+                let next_seq = seq_clone.borrow().wrapping_add(1);
+                *seq_clone.borrow_mut() = next_seq;
+
+                let searcher = FuzzySearchEngine::new();
+                let all_items = entries_clone.borrow();
+                let cat = *current_filter_clone.borrow();
+                *filtered_clone.borrow_mut() = searcher.filter_entries(&all_items, &trimmed, cat);
+                pop_fn();
+            })
+        };
 
         let trigger_search: Rc<dyn Fn(String)> = {
             let entries_clone = Rc::clone(&entries);
@@ -944,25 +1194,12 @@ impl ClipboardWindow {
 
             Rc::new(move |query_text: String| {
                 let trimmed = query_text.trim().to_string();
-                *current_query_clone.borrow_mut() = trimmed.clone();
-
                 if trimmed.is_empty() {
-                    // Instant restoration: cancel in-flight sequence, restore from local cache
-                    let next_seq = seq_clone.borrow().wrapping_add(1);
-                    *seq_clone.borrow_mut() = next_seq;
-
-                    let searcher = FuzzySearchEngine::new();
-                    let all_items = entries_clone.borrow();
-                    let cat = *current_filter_clone.borrow();
-                    *filtered_clone.borrow_mut() = searcher.filter_entries(&all_items, "", cat);
-                    pop_fn();
                     return;
                 }
 
                 // Active search: dispatch IPC query
-                let my_seq = seq_clone.borrow().wrapping_add(1);
-                *seq_clone.borrow_mut() = my_seq;
-
+                let my_seq = *seq_clone.borrow();
                 let filtered_c = Rc::clone(&filtered_clone);
                 let entries_c = Rc::clone(&entries_clone);
                 let filter_c = Rc::clone(&current_filter_clone);
@@ -991,23 +1228,26 @@ impl ClipboardWindow {
                         return;
                     }
 
-                    let searcher = FuzzySearchEngine::new();
-                    let cat = *filter_c.borrow();
-
-                    let final_entries = if !search_results.is_empty() {
-                        searcher.filter_entries(&search_results, &q_target, cat)
-                    } else {
-                        // Fallback to local filtering if daemon offline or returned 0
-                        searcher.filter_entries(&entries_c.borrow(), &q_target, cat)
-                    };
-
-                    *filtered_c.borrow_mut() = final_entries;
-                    pop_c();
+                    if !search_results.is_empty() {
+                        let searcher = FuzzySearchEngine::new();
+                        let cat = *filter_c.borrow();
+                        let final_entries =
+                            searcher.filter_entries(&search_results, &q_target, cat);
+                        *filtered_c.borrow_mut() = final_entries;
+                        pop_c();
+                    } else if filtered_c.borrow().is_empty() {
+                        let searcher = FuzzySearchEngine::new();
+                        let cat = *filter_c.borrow();
+                        *filtered_c.borrow_mut() =
+                            searcher.filter_entries(&entries_c.borrow(), &q_target, cat);
+                        pop_c();
+                    }
                 });
             })
         };
 
         let deb_source = Rc::clone(&debounce_source);
+        let local_search = Rc::clone(&apply_local_search);
         let trig_search = Rc::clone(&trigger_search);
         search_entry.connect_search_changed(move |entry| {
             let text = entry.text().to_string();
@@ -1015,20 +1255,18 @@ impl ClipboardWindow {
                 source.remove();
             }
 
-            if text.trim().is_empty() {
-                // Immediate zero-lag restore on empty
-                trig_search(text);
-            } else {
-                // 100ms debounce on typing
+            // Instant local match update (<1ms)
+            local_search(&text);
+
+            if !text.trim().is_empty() {
+                // Single 60ms debounce for full DB IPC lookup beyond local cache
                 let deb_ref = Rc::clone(&deb_source);
                 let trig = Rc::clone(&trig_search);
-                let source_id = glib::timeout_add_local_once(
-                    std::time::Duration::from_millis(100),
-                    move || {
+                let source_id =
+                    glib::timeout_add_local_once(std::time::Duration::from_millis(60), move || {
                         deb_ref.borrow_mut().take();
                         trig(text);
-                    },
-                );
+                    });
                 *deb_source.borrow_mut() = Some(source_id);
             }
         });
@@ -1130,9 +1368,16 @@ impl ClipboardWindow {
 
         clear_popover.set_child(Some(&pop_box));
 
+        let pop_closed_clear = Rc::clone(&popover_on_closed);
+        clear_popover.connect_closed(move |_| {
+            pop_closed_clear();
+        });
+
         let clear_popover_show = clear_popover.clone();
+        let pop_opened_clear = Rc::clone(&popover_on_opened);
         clear_all_btn.connect_clicked(move |_| {
             pin_check.set_active(false);
+            pop_opened_clear();
             clear_popover_show.popup();
         });
 
@@ -1144,8 +1389,26 @@ impl ClipboardWindow {
         let cfg_for_act = Rc::clone(&config);
         list_box.connect_row_activated(move |_, row| {
             let entry_id = row.widget_name();
-            let items = filtered_for_act.borrow();
-            if let Some(entry) = items.iter().find(|e| e.id == entry_id.as_str()) {
+            let activated_data = {
+                let items = filtered_for_act.borrow();
+                items
+                    .iter()
+                    .find(|e| e.id == entry_id.as_str())
+                    .map(|entry| {
+                        let current_clip = if entry.source_app.as_deref() == Some("Snippet") {
+                            items
+                                .iter()
+                                .find(|e| e.source_app.as_deref() != Some("Snippet"))
+                                .and_then(|e| e.text_content.as_deref().or(Some(&e.preview)))
+                                .map(str::to_string)
+                        } else {
+                            None
+                        };
+                        (entry.clone(), current_clip)
+                    })
+            };
+
+            if let Some((entry, current_clip)) = activated_data {
                 let entry_type = entry.entry_type;
                 let (auto_paste, move_to_top, delay_ms) = {
                     let cfg = cfg_for_act.borrow();
@@ -1162,34 +1425,36 @@ impl ClipboardWindow {
                 win_for_act.set_visible(false);
 
                 if entry_type == clipboard_history_core::domain::EntryType::Image {
-                    Self::paste_image_entry(entry, auto_paste, move_to_top, delay_ms);
+                    Self::paste_image_entry(&entry, auto_paste, move_to_top, delay_ms);
                 } else {
                     let mut text = entry
                         .text_content
                         .clone()
                         .unwrap_or_else(|| entry.preview.clone());
                     if entry.source_app.as_deref() == Some("Snippet") {
-                        let current_clip = items
-                            .iter()
-                            .find(|e| e.source_app.as_deref() != Some("Snippet"))
-                            .and_then(|e| e.text_content.as_deref().or(Some(&e.preview)));
                         text = clipboard_history_core::transforms::SnippetExpander::expand(
                             &text,
-                            current_clip,
+                            current_clip.as_deref(),
                         );
-                    }
-                    if let Some(display) = gdk4::Display::default() {
-                        display.clipboard().set_text(&text);
                     }
 
                     let text_clone = text.clone();
                     let id_for_touch = entry_id_str.clone();
+                    let paste_hash = clipboard_history_core::blob::BlobStore::compute_hash(
+                        text_clone.as_bytes(),
+                    );
                     glib::MainContext::default().spawn_local(async move {
                         if let Ok(client) = IpcClient::connect().await {
                             let _ = client.prepare_paste(&content_hash).await;
+                            if paste_hash != content_hash {
+                                let _ = client.prepare_paste(&paste_hash).await;
+                            }
                             if move_to_top {
                                 let _ = client.touch_entry(&id_for_touch).await;
                             }
+                        }
+                        if let Some(display) = gdk4::Display::default() {
+                            display.clipboard().set_text(&text_clone);
                         }
                         clipboard_history_core::copy_to_system_clipboard(&text_clone).await;
                         if auto_paste {
@@ -1217,12 +1482,97 @@ impl ClipboardWindow {
             }
         });
 
+        let list_rc_fallback = GestureClick::new();
+        list_rc_fallback.set_button(3);
+        list_rc_fallback.set_propagation_phase(PropagationPhase::Bubble);
+        let lb_rc_fb = list_box.clone();
+        let win_rc_fb = window.clone();
+        let filtered_rc_fb = Rc::clone(&filtered_entries);
+        let diff_rc_fb = Rc::clone(&diff_marked);
+        let cfg_rc_fb = Rc::clone(&config);
+        let pin_rc_fb = Rc::clone(&toggle_pin);
+        let del_rc_fb = Rc::clone(&delete_entry);
+        let mark_rc_fb = Rc::clone(&mark_for_diff);
+        let pop_open_fb = Rc::clone(&popover_on_opened);
+        let pop_close_fb = Rc::clone(&popover_on_closed);
+        list_rc_fallback.connect_pressed(move |gesture, _n_press, _x, y| {
+            let target_row = lb_rc_fb
+                .row_at_y(y as i32)
+                .filter(|r| r.is_selectable())
+                .or_else(|| lb_rc_fb.selected_row())
+                .or_else(|| {
+                    let mut idx = 0;
+                    while let Some(r) = lb_rc_fb.row_at_index(idx) {
+                        if r.is_selectable() {
+                            return Some(r);
+                        }
+                        idx += 1;
+                    }
+                    None
+                });
+            let Some(row) = target_row else {
+                return;
+            };
+            lb_rc_fb.select_row(Some(&row));
+            let entry_id = row.widget_name();
+            let items = filtered_rc_fb.borrow();
+            let Some(entry) = items.iter().find(|e| e.id == entry_id.as_str()).cloned() else {
+                return;
+            };
+            let diff_target = if let Some(ref marked) = *diff_rc_fb.borrow() {
+                if marked.id != entry.id && marked.entry_type != EntryType::Image {
+                    Some(marked.clone())
+                } else {
+                    None
+                }
+            } else {
+                let cur_pos = items.iter().position(|e| e.id == entry.id);
+                cur_pos.and_then(|pos| {
+                    items
+                        .iter()
+                        .skip(pos + 1)
+                        .find(|e| e.entry_type != EntryType::Image && e.id != entry.id)
+                        .or_else(|| {
+                            items
+                                .iter()
+                                .take(pos)
+                                .rev()
+                                .find(|e| e.entry_type != EntryType::Image && e.id != entry.id)
+                        })
+                        .cloned()
+                })
+            };
+            drop(items);
+            if let Some(existing_pop) = find_visible_popover(&win_rc_fb) {
+                existing_pop.popdown();
+            }
+            let anchor_btn = find_actions_button(&row);
+            let cfg_snap = cfg_rc_fb.borrow().clone();
+            let opts = TransformsOptions {
+                diff_target,
+                on_pin: Some(Rc::clone(&pin_rc_fb)),
+                on_del: Some(Rc::clone(&del_rc_fb)),
+                on_mark_diff: Some(Rc::clone(&mark_rc_fb)),
+                pointing_to: None,
+                on_opened: Some(Rc::clone(&pop_open_fb)),
+                on_closed: Some(Rc::clone(&pop_close_fb)),
+            };
+            if let Some(ref btn) = anchor_btn {
+                show_transforms_popover(btn, &entry, &win_rc_fb, &cfg_snap, opts);
+            } else {
+                show_transforms_popover(&row, &entry, &win_rc_fb, &cfg_snap, opts);
+            }
+            gesture.set_state(gtk4::EventSequenceState::Claimed);
+        });
+        list_box.add_controller(list_rc_fallback);
+
         // Keyboard Navigation Controller (Return, Shift+Enter, Up, Down, Escape, Del, P, Q, 1..9, Ctrl+T, Ctrl+Z, Ctrl+C, Tab)
         let key_controller = EventControllerKey::new();
         key_controller.set_propagation_phase(gtk4::PropagationPhase::Capture);
         let win_key = window.clone();
         let list_box_key = list_box.clone();
         let search_entry_key = search_entry.clone();
+        let search_focus_key = search_focus_ctrl.clone();
         let filtered_key = Rc::clone(&filtered_entries);
         let entries_key = Rc::clone(&entries);
         let fn_refresh_key = Rc::clone(&filter_and_render);
@@ -1235,15 +1585,34 @@ impl ClipboardWindow {
         let toast_key = toast_overlay.clone();
         let diff_marked_key = Rc::clone(&diff_marked);
         let mark_for_diff_key = Rc::clone(&mark_for_diff);
+        let fd_key = Rc::clone(&focus_dismiss);
+        let dt_key = Rc::clone(&dismiss_timer);
+        let pop_open_key = Rc::clone(&popover_on_opened);
+        let pop_close_key = Rc::clone(&popover_on_closed);
+
+        let is_search_focused = move || -> bool {
+            search_focus_key.contains_focus()
+                || gtk4::prelude::GtkWindowExt::focus(&win_key)
+                    .is_some_and(|fw| fw == search_entry_key || fw.is_ancestor(&search_entry_key))
+        };
+
+        let win_key_inner = window.clone();
+        let search_entry_key = search_entry.clone();
 
         key_controller.connect_key_pressed(move |_, key, _, state| {
-            // Dismiss popup
+            // Dismiss active popover first, or hide main popup
             if key == Key::Escape {
-                win_key.set_visible(false);
+                if let Some(pop) = find_visible_popover(&win_key_inner) {
+                    pop.popdown();
+                } else {
+                    let action = fd_key.borrow_mut().on_hide();
+                    apply_dismiss_action(&win_key_inner, &fd_key, &dt_key, action);
+                    win_key_inner.set_visible(false);
+                }
                 return glib::Propagation::Stop;
             }
 
-            // Tab / Shift+Tab: cycle category tabs
+            // Tab / Shift+Tab: cycle category tabs and keep focus in search entry
             if key == Key::Tab || key == Key::ISO_Left_Tab {
                 let cats = [
                     CategoryFilter::All,
@@ -1259,11 +1628,16 @@ impl ClipboardWindow {
                         (cur_idx + 1) % 3
                     };
                 switch_category_key(cats[next_idx]);
+                search_entry_key.grab_focus();
                 return glib::Propagation::Stop;
             }
 
-            // Undo Delete (Ctrl+Z)
-            if (key == Key::z || key == Key::Z) && state.contains(gdk4::ModifierType::CONTROL_MASK)
+            let search_focused = is_search_focused();
+
+            // Undo Delete (Ctrl+Z) only when not editing non-empty search text
+            if (key == Key::z || key == Key::Z)
+                && state.contains(gdk4::ModifierType::CONTROL_MASK)
+                && (!search_focused || search_entry_key.text().is_empty())
             {
                 undo_delete_key();
                 return glib::Propagation::Stop;
@@ -1273,7 +1647,7 @@ impl ClipboardWindow {
             if (key == Key::c || key == Key::C) && state.contains(gdk4::ModifierType::CONTROL_MASK)
             {
                 let mut search_has_selection = false;
-                if search_entry_key.has_focus() {
+                if search_focused {
                     use gtk4::prelude::EditableExt;
                     if let Some((start, end)) = search_entry_key.selection_bounds() {
                         if start != end {
@@ -1284,24 +1658,30 @@ impl ClipboardWindow {
                 if !search_has_selection {
                     if let Some(selected_row) = list_box_key.selected_row() {
                         let entry_id = selected_row.widget_name();
-                        let items = filtered_key.borrow();
-                        if let Some(entry) = items.iter().find(|e| e.id == entry_id.as_str()) {
-                            let text = entry
-                                .text_content
-                                .clone()
-                                .unwrap_or_else(|| entry.preview.clone());
-                            if let Some(display) = gdk4::Display::default() {
-                                display.clipboard().set_text(&text);
-                            }
-                            let text_clone = text.clone();
+                        let text_opt = {
+                            let items = filtered_key.borrow();
+                            items
+                                .iter()
+                                .find(|e| e.id == entry_id.as_str())
+                                .map(|entry| {
+                                    entry
+                                        .text_content
+                                        .clone()
+                                        .unwrap_or_else(|| entry.preview.clone())
+                                })
+                        };
+                        if let Some(text) = text_opt {
                             let hash = clipboard_history_core::blob::BlobStore::compute_hash(
-                                text_clone.as_bytes(),
+                                text.as_bytes(),
                             );
                             glib::MainContext::default().spawn_local(async move {
                                 if let Ok(client) = IpcClient::connect().await {
                                     let _ = client.prepare_paste(&hash).await;
                                 }
-                                clipboard_history_core::copy_to_system_clipboard(&text_clone).await;
+                                if let Some(display) = gdk4::Display::default() {
+                                    display.clipboard().set_text(&text);
+                                }
+                                clipboard_history_core::copy_to_system_clipboard(&text).await;
                             });
                             toast_key.add_toast(libadwaita::Toast::new("Copied to clipboard"));
                             return glib::Propagation::Stop;
@@ -1310,7 +1690,7 @@ impl ClipboardWindow {
                 }
             }
 
-            // Down arrow: move selection down (skipping non-selectable section headers)
+            // Down arrow: move selection down while preserving SearchEntry focus for uninterrupted typing
             if key == Key::Down {
                 let start_idx = list_box_key
                     .selected_row()
@@ -1320,14 +1700,14 @@ impl ClipboardWindow {
                 while let Some(next_row) = list_box_key.row_at_index(scan_idx) {
                     if next_row.is_selectable() {
                         list_box_key.select_row(Some(&next_row));
-                        next_row.grab_focus();
                         return glib::Propagation::Stop;
                     }
                     scan_idx += 1;
                 }
+                return glib::Propagation::Stop;
             }
 
-            // Up arrow: move selection up (skipping non-selectable section headers)
+            // Up arrow: move selection up while preserving SearchEntry focus
             if key == Key::Up {
                 if let Some(selected_row) = list_box_key.selected_row() {
                     let mut scan_idx = selected_row.index() - 1;
@@ -1335,7 +1715,6 @@ impl ClipboardWindow {
                         if let Some(prev_row) = list_box_key.row_at_index(scan_idx) {
                             if prev_row.is_selectable() {
                                 list_box_key.select_row(Some(&prev_row));
-                                prev_row.grab_focus();
                                 return glib::Propagation::Stop;
                             }
                         }
@@ -1391,13 +1770,16 @@ impl ClipboardWindow {
                         show_transforms_popover(
                             &selected_row,
                             entry,
-                            &win_key,
+                            &win_key_inner,
                             &cfg_snap,
                             TransformsOptions {
                                 diff_target,
                                 on_pin: Some(Rc::clone(&toggle_pin_key)),
                                 on_del: Some(Rc::clone(&delete_entry_key)),
                                 on_mark_diff: Some(Rc::clone(&mark_for_diff_key)),
+                                pointing_to: None,
+                                on_opened: Some(Rc::clone(&pop_open_key)),
+                                on_closed: Some(Rc::clone(&pop_close_key)),
                             },
                         );
                         return glib::Propagation::Stop;
@@ -1415,10 +1797,6 @@ impl ClipboardWindow {
                     if let Some(entry) = items.iter().find(|e| e.id == entry_id.as_str()) {
                         let raw_text = entry.text_content.as_deref().unwrap_or(&entry.preview);
                         let plain_text = TextTransforms::strip_formatting(raw_text);
-                        if let Some(display) = gdk4::Display::default() {
-                            display.clipboard().set_text(&plain_text);
-                        }
-                        win_key.set_visible(false);
                         let (auto_paste, move_to_top, delay_ms) = {
                             let cfg = cfg_key.borrow();
                             (
@@ -1428,6 +1806,10 @@ impl ClipboardWindow {
                             )
                         };
                         let entry_id_str = entry.id.clone();
+                        drop(items);
+                        let action = fd_key.borrow_mut().on_hide();
+                        apply_dismiss_action(&win_key_inner, &fd_key, &dt_key, action);
+                        win_key_inner.set_visible(false);
                         let hash = clipboard_history_core::blob::BlobStore::compute_hash(
                             plain_text.as_bytes(),
                         );
@@ -1438,6 +1820,9 @@ impl ClipboardWindow {
                                 if move_to_top {
                                     let _ = client.touch_entry(&id_for_touch).await;
                                 }
+                            }
+                            if let Some(display) = gdk4::Display::default() {
+                                display.clipboard().set_text(&plain_text);
                             }
                             clipboard_history_core::copy_to_system_clipboard(&plain_text).await;
                             if auto_paste {
@@ -1472,10 +1857,11 @@ impl ClipboardWindow {
                 }
             }
 
-            // Delete key: delete entry if search is unfocused or search query is empty
-            if key == Key::Delete
-                && (!search_entry_key.has_focus() || search_entry_key.text().is_empty())
-            {
+            let allow_unmodified =
+                crate::focus_dismiss::should_intercept_unmodified_shortcut(search_focused);
+
+            // Delete key: ONLY when SearchEntry is not focused
+            if key == Key::Delete && allow_unmodified {
                 if let Some(selected_row) = list_box_key.selected_row() {
                     let entry_id = selected_row.widget_name();
                     delete_entry_key(entry_id.as_str());
@@ -1488,7 +1874,7 @@ impl ClipboardWindow {
 
             // D key: Diff viewer comparing selected row with marked baseline (or adjacent item)
             let is_d = key == Key::d || key == Key::D;
-            if is_d && (!search_entry_key.has_focus() || has_ctrl_or_alt) {
+            if is_d && (allow_unmodified || has_ctrl_or_alt) {
                 if let Some(selected_row) = list_box_key.selected_row() {
                     let entry_id = selected_row.widget_name();
                     let items = filtered_key.borrow();
@@ -1535,8 +1921,11 @@ impl ClipboardWindow {
                                     "Baseline: {}",
                                     target.preview.chars().take(28).collect::<String>()
                                 );
+                                drop(items);
 
-                                win_key.set_visible(false);
+                                let action = fd_key.borrow_mut().on_hide();
+                                apply_dismiss_action(&win_key_inner, &fd_key, &dt_key, action);
+                                win_key_inner.set_visible(false);
                                 crate::diff_dialog::DiffDialog::show(
                                     None,
                                     text_other,
@@ -1558,22 +1947,27 @@ impl ClipboardWindow {
 
             // M key: mark current selected item as diff baseline
             let is_m = key == Key::m || key == Key::M;
-            if is_m && (!search_entry_key.has_focus() || has_ctrl_or_alt) {
+            if is_m && (allow_unmodified || has_ctrl_or_alt) {
                 if let Some(selected_row) = list_box_key.selected_row() {
                     let entry_id = selected_row.widget_name();
-                    let items = filtered_key.borrow();
-                    if let Some(entry) = items.iter().find(|e| e.id == entry_id.as_str()) {
-                        if entry.entry_type != EntryType::Image {
-                            mark_for_diff_key(entry);
-                            return glib::Propagation::Stop;
-                        }
+                    let mark_entry = {
+                        let items = filtered_key.borrow();
+                        items
+                            .iter()
+                            .find(|e| e.id == entry_id.as_str())
+                            .filter(|e| e.entry_type != EntryType::Image)
+                            .cloned()
+                    };
+                    if let Some(entry) = mark_entry {
+                        mark_for_diff_key(&entry);
+                        return glib::Propagation::Stop;
                     }
                 }
             }
 
             // P key: toggle pin (unfocused or with Ctrl/Alt)
             let is_p = key == Key::p || key == Key::P;
-            if is_p && (!search_entry_key.has_focus() || has_ctrl_or_alt) {
+            if is_p && (allow_unmodified || has_ctrl_or_alt) {
                 if let Some(selected_row) = list_box_key.selected_row() {
                     let entry_id = selected_row.widget_name();
                     toggle_pin_key(entry_id.as_str());
@@ -1582,7 +1976,7 @@ impl ClipboardWindow {
             }
 
             // Non-focused shortcuts
-            if !search_entry_key.has_focus() {
+            if allow_unmodified {
                 // BackSpace: remove entry
                 if key == Key::BackSpace {
                     if let Some(selected_row) = list_box_key.selected_row() {
@@ -1593,9 +1987,7 @@ impl ClipboardWindow {
                 }
 
                 // Quick 1..9 Pasting
-                if !state.contains(gdk4::ModifierType::CONTROL_MASK)
-                    && !state.contains(gdk4::ModifierType::ALT_MASK)
-                {
+                if !has_ctrl_or_alt {
                     let digit_opt = match key {
                         Key::_1 => Some(0),
                         Key::_2 => Some(1),
@@ -1610,8 +2002,11 @@ impl ClipboardWindow {
                     };
                     if let Some(digit) = digit_opt {
                         let items = filtered_key.borrow();
-                        if let Some(entry) = items.get(digit) {
-                            win_key.set_visible(false);
+                        if let Some(entry) = items.get(digit).cloned() {
+                            drop(items);
+                            let action = fd_key.borrow_mut().on_hide();
+                            apply_dismiss_action(&win_key_inner, &fd_key, &dt_key, action);
+                            win_key_inner.set_visible(false);
                             let (auto_paste, move_to_top, delay_ms) = {
                                 let cfg = cfg_key.borrow();
                                 (
@@ -1626,21 +2021,21 @@ impl ClipboardWindow {
 
                             if entry.entry_type == clipboard_history_core::domain::EntryType::Image
                             {
-                                Self::paste_image_entry(entry, auto_paste, move_to_top, delay_ms);
+                                Self::paste_image_entry(&entry, auto_paste, move_to_top, delay_ms);
                             } else {
                                 let text = entry
                                     .text_content
                                     .clone()
                                     .unwrap_or_else(|| entry.preview.clone());
-                                if let Some(display) = gdk4::Display::default() {
-                                    display.clipboard().set_text(&text);
-                                }
                                 glib::MainContext::default().spawn_local(async move {
                                     if let Ok(client) = IpcClient::connect().await {
                                         let _ = client.prepare_paste(&content_hash).await;
                                         if move_to_top {
                                             let _ = client.touch_entry(&id_for_touch).await;
                                         }
+                                    }
+                                    if let Some(display) = gdk4::Display::default() {
+                                        display.clipboard().set_text(&text);
                                     }
                                     clipboard_history_core::copy_to_system_clipboard(&text).await;
                                     if auto_paste {
@@ -1709,9 +2104,19 @@ impl ClipboardWindow {
             filter_and_render,
             daemon_connected,
             toast_overlay,
-            presented_time,
-            has_been_focused,
+            search_entry,
+            focus_dismiss,
+            dismiss_timer,
+            refresh_in_flight,
         }
+    }
+
+    pub fn has_been_active_since_present(&self) -> bool {
+        self.focus_dismiss.borrow().has_been_active_since_present()
+    }
+
+    pub fn was_recently_deactivated(&self, window: std::time::Duration) -> bool {
+        self.focus_dismiss.borrow().was_recently_deactivated(window)
     }
 
     /// Retrieves X11 Window ID (XID) for the given window surface if on X11
@@ -1719,6 +2124,118 @@ impl ClipboardWindow {
         let surface = win.surface()?;
         let x11_surf = surface.downcast_ref::<gdk4_x11::X11Surface>()?;
         Some(x11_surf.xid() as u32)
+    }
+
+    pub(crate) fn is_wayland_backend(win: Option<&Window>) -> bool {
+        if let Some(w) = win {
+            if Self::get_window_xid(w).is_some() {
+                return false;
+            }
+        }
+        if let Some(display) = gdk4::Display::default() {
+            let type_name = display.type_().name();
+            if type_name.contains("Wayland") {
+                return true;
+            }
+            if type_name.contains("X11") {
+                return false;
+            }
+        }
+        std::env::var("WAYLAND_DISPLAY")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+            || std::env::var("XDG_SESSION_TYPE")
+                .ok()
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("wayland"))
+    }
+
+    /// Sets X11 EWMH utility/popup properties (`UTILITY`, `SKIP_TASKBAR`, `SKIP_PAGER`, `ABOVE`).
+    /// No-op on Wayland (`X11Surface` absent).
+    fn apply_x11_popup_hints(win: &Window) {
+        let Some(xid) = Self::get_window_xid(win) else {
+            return;
+        };
+
+        let Ok((conn, screen_num)) = x11rb::connect(None) else {
+            return;
+        };
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{
+            AtomEnum, ClientMessageData, ClientMessageEvent, ConnectionExt, EventMask, PropMode,
+            CLIENT_MESSAGE_EVENT,
+        };
+        use x11rb::wrapper::ConnectionExt as _;
+
+        let Some(screen) = conn.setup().roots.get(screen_num) else {
+            return;
+        };
+        let root = screen.root;
+
+        let atom_id = |name: &[u8]| -> Option<u32> {
+            conn.intern_atom(false, name)
+                .ok()?
+                .reply()
+                .ok()
+                .map(|r| r.atom)
+        };
+
+        let Some(win_type_atom) = atom_id(b"_NET_WM_WINDOW_TYPE") else {
+            return;
+        };
+        let Some(utility_atom) = atom_id(b"_NET_WM_WINDOW_TYPE_UTILITY") else {
+            return;
+        };
+        let Some(wm_state_atom) = atom_id(b"_NET_WM_STATE") else {
+            return;
+        };
+        let Some(skip_taskbar) = atom_id(b"_NET_WM_STATE_SKIP_TASKBAR") else {
+            return;
+        };
+        let Some(skip_pager) = atom_id(b"_NET_WM_STATE_SKIP_PAGER") else {
+            return;
+        };
+        let Some(above_atom) = atom_id(b"_NET_WM_STATE_ABOVE") else {
+            return;
+        };
+
+        let _ = conn.change_property32(
+            PropMode::REPLACE,
+            xid,
+            win_type_atom,
+            AtomEnum::ATOM,
+            &[utility_atom],
+        );
+
+        let states = [skip_taskbar, skip_pager, above_atom];
+        let _ = conn.change_property32(
+            PropMode::REPLACE,
+            xid,
+            wm_state_atom,
+            AtomEnum::ATOM,
+            &states,
+        );
+
+        for pair in [
+            [1u32, skip_taskbar, skip_pager, 2, 0],
+            [1u32, above_atom, 0, 2, 0],
+        ] {
+            let msg = ClientMessageEvent {
+                response_type: CLIENT_MESSAGE_EVENT,
+                format: 32,
+                sequence: 0,
+                window: xid,
+                type_: wm_state_atom,
+                data: ClientMessageData::from(pair),
+            };
+            let _ = conn.send_event(
+                false,
+                root,
+                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                msg,
+            );
+        }
+
+        let _ = conn.flush();
     }
 
     /// Queries the current mouse cursor location on the root screen
@@ -1731,27 +2248,56 @@ impl ClipboardWindow {
             return None;
         }
 
-        // 1. Try hyprctl (Hyprland Wayland) only if running Hyprland
+        // 1. Try hyprctl (Hyprland Wayland) only if running Hyprland (bounded 100ms timeout)
         if std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_ok() && which::which("hyprctl").is_ok() {
-            if let Ok(output) = std::process::Command::new("hyprctl")
+            if let Ok(mut child) = std::process::Command::new("hyprctl")
                 .arg("cursorpos")
-                .output()
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
             {
-                if output.status.success() {
-                    let s = String::from_utf8_lossy(&output.stdout);
-                    let parts: Vec<&str> = s.trim().split(',').collect();
-                    if parts.len() == 2 {
-                        if let (Ok(x), Ok(y)) = (
-                            parts[0].trim().parse::<i32>(),
-                            parts[1].trim().parse::<i32>(),
-                        ) {
-                            if x >= 0 && y >= 0 {
-                                return Some((x, y));
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+                let finished = loop {
+                    match child.try_wait() {
+                        Ok(Some(st)) => break st.success(),
+                        Ok(None) => {
+                            if std::time::Instant::now() >= deadline {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                break false;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(_) => break false,
+                    }
+                };
+                if finished {
+                    if let Some(mut stdout) = child.stdout.take() {
+                        let mut buf = Vec::new();
+                        if std::io::Read::read_to_end(&mut stdout, &mut buf).is_ok() {
+                            let s = String::from_utf8_lossy(&buf);
+                            let parts: Vec<&str> = s.trim().split(',').collect();
+                            if parts.len() == 2 {
+                                if let (Ok(x), Ok(y)) = (
+                                    parts[0].trim().parse::<i32>(),
+                                    parts[1].trim().parse::<i32>(),
+                                ) {
+                                    if x >= 0 && y >= 0 {
+                                        return Some((x, y));
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
+        }
+
+        // Generic Wayland compositors isolate global cursor queries from client windows;
+        // never leak XWayland `x11rb` / `xdotool` pointer queries on Wayland.
+        if Self::is_wayland_backend(None) {
+            return None;
         }
 
         // 2. Try native X11 query pointer via x11rb
@@ -1769,7 +2315,7 @@ impl ClipboardWindow {
             }
         }
 
-        // 3. Fallback to xdotool getmouselocation (X11 only when DISPLAY and binary exist)
+        // 3. Fallback to xdotool getmouselocation strictly on X11 when DISPLAY and binary exist
         let xdotool_output = if std::env::var("DISPLAY").is_ok() && which::which("xdotool").is_ok()
         {
             std::process::Command::new("xdotool")
@@ -1802,9 +2348,42 @@ impl ClipboardWindow {
         None
     }
 
+    pub fn hide_popup(&self) {
+        let action = self.focus_dismiss.borrow_mut().on_hide();
+        apply_dismiss_action(
+            &self.window,
+            &self.focus_dismiss,
+            &self.dismiss_timer,
+            action,
+        );
+        if self.window.is_visible() {
+            self.window.set_visible(false);
+        }
+        let w_idle = self.window.clone();
+        let se = self.search_entry.clone();
+        glib::idle_add_local_once(move || {
+            if !w_idle.is_visible() && !se.text().is_empty() {
+                se.set_text("");
+            }
+        });
+    }
+
     /// Positions and presents the clipboard window near the mouse or cleanly centered
     pub fn present_near_cursor(&self) {
+        self.present_near_cursor_with_token(None);
+    }
+
+    /// Positions and presents the clipboard window with an optional Wayland/X11 activation token
+    pub fn present_near_cursor_with_token(&self, activation_token: Option<&str>) {
         gtk4::prelude::WidgetExt::realize(&self.window);
+        Self::apply_x11_popup_hints(&self.window);
+
+        if let Some(token) = activation_token {
+            let trimmed = token.trim();
+            if !trimmed.is_empty() {
+                self.window.set_startup_id(trimmed);
+            }
+        }
 
         // 1. Query mouse cursor position
         let cursor_opt = Self::get_cursor_position();
@@ -1900,8 +2479,16 @@ impl ClipboardWindow {
             };
 
         info!(
-            "Presenting window: is_gnome={} cursor={:?} target=({},{}) monitor=({},{},{}x{})",
-            is_gnome, cursor_opt, target_x, target_y, mon_x, mon_y, mon_w, mon_h
+            "Presenting window: is_gnome={} wayland={} cursor={:?} target=({},{}) monitor=({},{},{}x{})",
+            is_gnome,
+            Self::is_wayland_backend(Some(&self.window)),
+            cursor_opt,
+            target_x,
+            target_y,
+            mon_x,
+            mon_y,
+            mon_w,
+            mon_h
         );
 
         // Refresh runtime config from daemon so stale startup config never overrides daemon state
@@ -1916,136 +2503,101 @@ impl ClipboardWindow {
             Rc::clone(&self.entries),
             Rc::clone(&self.daemon_connected),
             Rc::clone(&self.filter_and_render),
+            Rc::clone(&self.refresh_in_flight),
+            true,
         );
 
-        // Present window
-        *self.has_been_focused.borrow_mut() = false;
-        *self.presented_time.borrow_mut() = std::time::Instant::now();
+        // Reset focus/dismiss state cleanly and cancel any leftover dismiss timer
+        let action = self
+            .focus_dismiss
+            .borrow_mut()
+            .on_present(self.window.is_active());
+        apply_dismiss_action(
+            &self.window,
+            &self.focus_dismiss,
+            &self.dismiss_timer,
+            action,
+        );
+
+        // Present once, then re-apply X11 hints and focus SearchEntry
         self.window.present();
-
-        // Immediately force activation and raise above any background/active windows
+        Self::apply_x11_popup_hints(&self.window);
         Self::force_activate_window(&self.window);
+        self.search_entry.grab_focus();
 
-        let win_act = self.window.clone();
-        glib::timeout_add_local_once(std::time::Duration::from_millis(50), move || {
-            Self::force_activate_window(&win_act);
+        let win_focus = self.window.clone();
+        let se_focus = self.search_entry.clone();
+        glib::idle_add_local_once(move || {
+            if win_focus.is_visible() && find_visible_popover(&win_focus).is_none() {
+                se_focus.grab_focus();
+            }
         });
 
-        if !is_gnome {
-            // Immediately apply move
+        let has_x11 = Self::get_window_xid(&self.window).is_some();
+        let is_hyprland =
+            std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_ok() && which::which("hyprctl").is_ok();
+        if !is_gnome && (has_x11 || is_hyprland) {
             Self::apply_window_move(&self.window, target_x, target_y);
-
-            // Schedule delayed moves to override window manager's initial placement
             let win_c1 = self.window.clone();
-            glib::timeout_add_local_once(std::time::Duration::from_millis(30), move || {
-                Self::apply_window_move(&win_c1, target_x, target_y);
-            });
-
-            let win_c2 = self.window.clone();
-            glib::timeout_add_local_once(std::time::Duration::from_millis(80), move || {
-                Self::apply_window_move(&win_c2, target_x, target_y);
-            });
-
-            let win_c3 = self.window.clone();
-            glib::timeout_add_local_once(std::time::Duration::from_millis(150), move || {
-                Self::apply_window_move(&win_c3, target_x, target_y);
+            glib::timeout_add_local_once(std::time::Duration::from_millis(40), move || {
+                if win_c1.is_visible() {
+                    Self::apply_window_move(&win_c1, target_x, target_y);
+                }
             });
         }
     }
 
-    /// Forces window activation and focus to the foreground across X11 and Wayland
+    /// Raises and activates window cleanly on X11; Wayland activation is handled via `window.present()` + `startup_id`.
     pub fn force_activate_window(win: &Window) {
-        win.present();
+        let Some(xid) = Self::get_window_xid(win) else {
+            return;
+        };
 
-        let xid_opt = Self::get_window_xid(win);
-        if let Some(xid) = xid_opt {
-            // 1. Send EWMH _NET_ACTIVE_WINDOW ClientMessage with real X server timestamp
-            if let Ok((conn, screen_num)) = x11rb::connect(None) {
-                use x11rb::connection::Connection;
-                use x11rb::protocol::xproto::{
-                    AtomEnum, ClientMessageData, ClientMessageEvent, ConnectionExt,
-                    CreateWindowAux, EventMask, PropMode, WindowClass, CLIENT_MESSAGE_EVENT,
-                };
-                use x11rb::wrapper::ConnectionExt as _;
+        if let Ok((conn, screen_num)) = x11rb::connect(None) {
+            use x11rb::connection::Connection;
+            use x11rb::protocol::xproto::{
+                ClientMessageData, ClientMessageEvent, ConfigureWindowAux, ConnectionExt,
+                EventMask, StackMode, CLIENT_MESSAGE_EVENT,
+            };
 
-                let root = conn.setup().roots[screen_num].root;
-                if let (Ok(net_active_cookie), Ok(get_time_cookie)) = (
-                    conn.intern_atom(false, b"_NET_ACTIVE_WINDOW"),
-                    conn.intern_atom(false, b"_CLIPBOARD_GET_TIME"),
-                ) {
-                    if let (Ok(net_active_atom), Ok(get_time_atom)) =
-                        (net_active_cookie.reply(), get_time_cookie.reply())
-                    {
-                        if let Ok(temp_win) = conn.generate_id() {
-                            let win_aux =
-                                CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE);
-                            if conn
-                                .create_window(
-                                    0,
-                                    temp_win,
-                                    root,
-                                    -10,
-                                    -10,
-                                    1,
-                                    1,
-                                    0,
-                                    WindowClass::INPUT_OUTPUT,
-                                    0,
-                                    &win_aux,
-                                )
-                                .is_ok()
-                            {
-                                let _ = conn.change_property8(
-                                    PropMode::REPLACE,
-                                    temp_win,
-                                    get_time_atom.atom,
-                                    AtomEnum::CARDINAL,
-                                    b"1",
-                                );
-                                let _ = conn.flush();
+            let Some(screen) = conn.setup().roots.get(screen_num) else {
+                return;
+            };
+            let root = screen.root;
 
-                                let mut server_time = 0u32;
-                                for _ in 0..15 {
-                                    if let Ok(Some(x11rb::protocol::Event::PropertyNotify(pn))) =
-                                        conn.poll_for_event()
-                                    {
-                                        server_time = pn.time;
-                                        break;
-                                    }
-                                    std::thread::sleep(std::time::Duration::from_millis(2));
-                                }
-                                let _ = conn.destroy_window(temp_win);
+            let _ =
+                conn.configure_window(xid, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+            let _ = conn.map_window(xid);
 
-                                let client_msg = ClientMessageEvent {
-                                    response_type: CLIENT_MESSAGE_EVENT,
-                                    format: 32,
-                                    sequence: 0,
-                                    window: xid,
-                                    type_: net_active_atom.atom,
-                                    data: ClientMessageData::from([
-                                        2u32, // source: pager/user direct
-                                        server_time,
-                                        0u32,
-                                        0u32,
-                                        0u32,
-                                    ]),
-                                };
-                                let _ = conn.send_event(
-                                    false,
-                                    root,
-                                    EventMask::SUBSTRUCTURE_REDIRECT
-                                        | EventMask::SUBSTRUCTURE_NOTIFY,
-                                    client_msg,
-                                );
-                                let _ = conn.map_window(xid);
-                                let _ = conn.flush();
-                            }
-                        }
-                    }
+            if let Ok(net_active_cookie) = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW") {
+                if let Ok(net_active_atom) = net_active_cookie.reply() {
+                    let client_msg = ClientMessageEvent {
+                        response_type: CLIENT_MESSAGE_EVENT,
+                        format: 32,
+                        sequence: 0,
+                        window: xid,
+                        type_: net_active_atom.atom,
+                        data: ClientMessageData::from([
+                            2u32, // source: pager/user direct
+                            x11rb::CURRENT_TIME,
+                            0u32,
+                            0u32,
+                            0u32,
+                        ]),
+                    };
+                    let _ = conn.send_event(
+                        false,
+                        root,
+                        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                        client_msg,
+                    );
                 }
             }
+            let _ = conn.flush();
+            return;
+        }
 
-            // 2. Extra safeguard via xdotool on X11
+        if which::which("xdotool").is_ok() {
             let _ = std::process::Command::new("xdotool")
                 .args([
                     "windowactivate",
@@ -2057,7 +2609,7 @@ impl ClipboardWindow {
         }
     }
 
-    /// Moves window to target coordinates across Wayland (Hyprland) and X11
+    /// Moves window to target coordinates on Hyprland Wayland or X11 (no-op on generic Wayland)
     fn apply_window_move(win: &Window, target_x: i32, target_y: i32) {
         let is_gnome = std::env::var("XDG_CURRENT_DESKTOP")
             .unwrap_or_default()
@@ -2077,27 +2629,26 @@ impl ClipboardWindow {
                     .args(["--batch", &batch])
                     .output();
             });
+            return;
         }
 
-        // 2. X11 / Xwayland window move
-        let xid_opt = Self::get_window_xid(win);
-
-        if let Some(xid) = xid_opt {
-            let _ = std::process::Command::new("xdotool")
-                .args([
-                    "windowmove",
-                    &xid.to_string(),
-                    &target_x.to_string(),
-                    &target_y.to_string(),
-                ])
-                .spawn();
-
+        // 2. X11 native window move (only when X11Surface is present)
+        if let Some(xid) = Self::get_window_xid(win) {
             if let Ok((conn, _)) = x11rb::connect(None) {
                 use x11rb::connection::Connection;
                 use x11rb::protocol::xproto::{ConfigureWindowAux, ConnectionExt};
                 let aux = ConfigureWindowAux::new().x(target_x).y(target_y);
                 let _ = conn.configure_window(xid, &aux);
                 let _ = conn.flush();
+            } else if which::which("xdotool").is_ok() {
+                let _ = std::process::Command::new("xdotool")
+                    .args([
+                        "windowmove",
+                        &xid.to_string(),
+                        &target_x.to_string(),
+                        &target_y.to_string(),
+                    ])
+                    .spawn();
             }
         }
     }
@@ -2205,9 +2756,29 @@ impl ClipboardWindow {
         entries_cell: Rc<RefCell<Vec<ClipboardEntry>>>,
         daemon_connected_cell: Rc<RefCell<bool>>,
         fn_refresh: Rc<dyn Fn()>,
+        in_flight: Rc<Cell<bool>>,
+        allow_auto_start: bool,
     ) {
+        if in_flight.get() {
+            return;
+        }
+        in_flight.set(true);
+
+        struct InFlightReset(Rc<Cell<bool>>);
+        impl Drop for InFlightReset {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+
         glib::MainContext::default().spawn_local(async move {
-            match Self::ensure_daemon_running().await {
+            let _reset_guard = InFlightReset(in_flight);
+            let client_opt = if allow_auto_start {
+                Self::ensure_daemon_running().await
+            } else {
+                IpcClient::connect().await.ok()
+            };
+            match client_opt {
                 Some(client) => {
                     let was_connected = *daemon_connected_cell.borrow();
                     *daemon_connected_cell.borrow_mut() = true;
@@ -2290,9 +2861,11 @@ struct RowConfig<'a> {
     on_del: ActionCallback,
     diff_target: Option<ClipboardEntry>,
     on_mark_diff: Option<EntryCallback>,
+    on_popover_opened: Option<VoidCallback>,
+    on_popover_closed: Option<VoidCallback>,
 }
 
-/// Helper to construct and configure an EntryRow with full actions, pin, and delete button handlers
+/// Helper to construct and configure an EntryRow with full actions, pin, delete, and right-click context menu handlers
 fn create_configured_entry_row(
     entry: &ClipboardEntry,
     index: usize,
@@ -2310,16 +2883,21 @@ fn create_configured_entry_row(
     });
     entry_row.row.add_controller(motion_controller);
 
+    let make_popover_options = |pointing_to: Option<gdk4::Rectangle>| TransformsOptions {
+        diff_target: cfg.diff_target.clone(),
+        on_pin: Some(Rc::clone(&cfg.on_pin)),
+        on_del: Some(Rc::clone(&cfg.on_del)),
+        on_mark_diff: cfg.on_mark_diff.as_ref().map(Rc::clone),
+        pointing_to,
+        on_opened: cfg.on_popover_opened.as_ref().map(Rc::clone),
+        on_closed: cfg.on_popover_closed.as_ref().map(Rc::clone),
+    };
+
     // Actions / Transforms button (···)
     let entry_for_popover = entry.clone();
     let win_for_pop = cfg.window.clone();
     let cfg_for_pop = Rc::clone(cfg.config);
-    let options = TransformsOptions {
-        diff_target: cfg.diff_target,
-        on_pin: Some(cfg.on_pin),
-        on_del: Some(cfg.on_del),
-        on_mark_diff: cfg.on_mark_diff,
-    };
+    let opts_btn = make_popover_options(None);
     entry_row.actions_btn.connect_clicked(move |btn| {
         let cfg_snap = cfg_for_pop.borrow().clone();
         show_transforms_popover(
@@ -2328,13 +2906,52 @@ fn create_configured_entry_row(
             &win_for_pop,
             &cfg_snap,
             TransformsOptions {
-                diff_target: options.diff_target.clone(),
-                on_pin: options.on_pin.as_ref().map(Rc::clone),
-                on_del: options.on_del.as_ref().map(Rc::clone),
-                on_mark_diff: options.on_mark_diff.as_ref().map(Rc::clone),
+                diff_target: opts_btn.diff_target.clone(),
+                on_pin: opts_btn.on_pin.as_ref().map(Rc::clone),
+                on_del: opts_btn.on_del.as_ref().map(Rc::clone),
+                on_mark_diff: opts_btn.on_mark_diff.as_ref().map(Rc::clone),
+                pointing_to: None,
+                on_opened: opts_btn.on_opened.as_ref().map(Rc::clone),
+                on_closed: opts_btn.on_closed.as_ref().map(Rc::clone),
             },
         );
     });
+
+    // Right-click (button 3) context menu directly on EntryRow
+    let right_click = GestureClick::new();
+    right_click.set_button(3);
+    right_click.set_propagation_phase(PropagationPhase::Capture);
+    let row_rc = entry_row.row.clone();
+    let actions_btn_rc = entry_row.actions_btn.clone();
+    let list_box_rc = cfg.list_box.clone();
+    let entry_rc = entry.clone();
+    let win_rc = cfg.window.clone();
+    let cfg_rc = Rc::clone(cfg.config);
+    let opts_rc = make_popover_options(None);
+    right_click.connect_pressed(move |gesture, _n_press, _x, _y| {
+        if let Some(existing_pop) = find_visible_popover(&win_rc) {
+            existing_pop.popdown();
+        }
+        list_box_rc.select_row(Some(&row_rc));
+        let cfg_snap = cfg_rc.borrow().clone();
+        show_transforms_popover(
+            &actions_btn_rc,
+            &entry_rc,
+            &win_rc,
+            &cfg_snap,
+            TransformsOptions {
+                diff_target: opts_rc.diff_target.clone(),
+                on_pin: opts_rc.on_pin.as_ref().map(Rc::clone),
+                on_del: opts_rc.on_del.as_ref().map(Rc::clone),
+                on_mark_diff: opts_rc.on_mark_diff.as_ref().map(Rc::clone),
+                pointing_to: None,
+                on_opened: opts_rc.on_opened.as_ref().map(Rc::clone),
+                on_closed: opts_rc.on_closed.as_ref().map(Rc::clone),
+            },
+        );
+        gesture.set_state(gtk4::EventSequenceState::Claimed);
+    });
+    entry_row.row.add_controller(right_click);
 
     entry_row
 }

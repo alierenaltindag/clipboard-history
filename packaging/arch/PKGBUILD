@@ -1,12 +1,12 @@
 # Maintainer: Ali Eren Altındağ <alierenaltindaag@gmail.com>
 pkgname=clipboard-history
-pkgver=1.2.13
+pkgver=1.2.14
 pkgrel=1
 pkgdesc="High-performance Universal Clipboard History utility for Linux (Win+V alternative)"
 arch=('x86_64' 'aarch64')
 url="https://github.com/alierenaltindag/clipboard-history"
 license=('MIT' 'Apache-2.0')
-depends=('libx11' 'libxtst' 'wl-clipboard')
+depends=('gtk4' 'libadwaita' 'libx11' 'libxtst' 'wl-clipboard')
 optdepends=(
     'wtype: Wayland paste simulation on wlroots'
     'ydotool: Generic Wayland paste simulation'
@@ -15,6 +15,7 @@ optdepends=(
     'tesseract-data-eng: English language data for OCR'
 )
 makedepends=('cargo' 'rust' 'pkgconf')
+install=clipboard-history.install
 source=("$pkgname-$pkgver.tar.gz")
 sha256sums=('SKIP')
 
@@ -37,5 +38,10 @@ package() {
     ln -sf clipboard-history.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/com.antigravity.ClipboardHistory.svg"
     mkdir -p "$pkgdir/usr/share/icons/hicolor"
     cp -r packaging/desktop/icons/hicolor/* "$pkgdir/usr/share/icons/hicolor/"
+    for size in 16 24 32 48 64 128 256 512; do
+        if [[ -f "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/clipboard-history.png" ]]; then
+            ln -sf clipboard-history.png "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/com.antigravity.ClipboardHistory.png"
+        fi
+    done
     install -Dm644 packaging/systemd/clipboard-history.service "$pkgdir/usr/lib/systemd/user/clipboard-history.service"
 }

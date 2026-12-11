@@ -1,9 +1,41 @@
 use crate::ipc::protocol::FirewallCheckResult;
 use std::process::Command;
 
+fn is_private_rfc1918_cidr(cidr: &str) -> bool {
+    let Some((ip_part, prefix_part)) = cidr.split_once('/') else {
+        return false;
+    };
+    if prefix_part.parse::<u8>().is_err() {
+        return false;
+    }
+    let Ok(ip) = ip_part.parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    let octets = ip.octets();
+    octets[0] == 10
+        || (octets[0] == 172 && (16..=31).contains(&octets[1]))
+        || (octets[0] == 192 && octets[1] == 168)
+}
+
 /// Detects the host's active local network subnet (e.g., 192.168.1.0/24).
-/// Filters out virtual interfaces (docker, br-, veth, tun, wg) to find the physical LAN.
+/// Filters out virtual interfaces (docker, br-, veth, tun, wg, tailscale, podman) to find the physical LAN.
 pub fn detect_local_subnet() -> String {
+    let default_dev = Command::new("ip")
+        .args(["-4", "route", "show", "default"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            let text = String::from_utf8_lossy(&o.stdout);
+            text.lines().find_map(|line| {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                parts
+                    .windows(2)
+                    .find(|w| w[0] == "dev")
+                    .map(|w| w[1].to_string())
+            })
+        });
+
     // 1. Try reading routes via `ip -4 route show scope link`
     if let Ok(output) = Command::new("ip")
         .args(["-4", "route", "show", "scope", "link"])
@@ -11,27 +43,26 @@ pub fn detect_local_subnet() -> String {
     {
         if output.status.success() {
             let text = String::from_utf8_lossy(&output.stdout);
+            let mut fallback_cidr: Option<String> = None;
             for line in text.lines() {
                 let parts: Vec<&str> = line.split_whitespace().collect();
                 if parts.len() >= 3 && parts[1] == "dev" {
                     let dev = parts[2];
-                    if !dev.starts_with("docker")
-                        && !dev.starts_with("br-")
-                        && !dev.starts_with("veth")
-                        && !dev.starts_with("tun")
-                        && !dev.starts_with("wg")
-                        && !dev.starts_with("virbr")
-                    {
+                    if !crate::sync::is_virtual_interface(dev) {
                         let cidr = parts[0];
-                        if cidr.contains('/')
-                            && (cidr.starts_with("192.168.")
-                                || cidr.starts_with("10.")
-                                || cidr.starts_with("172."))
-                        {
-                            return cidr.to_string();
+                        if is_private_rfc1918_cidr(cidr) {
+                            if default_dev.as_deref() == Some(dev) {
+                                return cidr.to_string();
+                            }
+                            if fallback_cidr.is_none() {
+                                fallback_cidr = Some(cidr.to_string());
+                            }
                         }
                     }
                 }
+            }
+            if let Some(cidr) = fallback_cidr {
+                return cidr;
             }
         }
     }
@@ -93,7 +124,7 @@ pub fn check_firewall_status() -> FirewallCheckResult {
             };
         } else {
             let cmd = format!(
-                "sudo ufw allow from {} to any port 54123 && sudo ufw allow from {} to any port 54124 && sudo chmod 644 /etc/ufw/user.rules /etc/ufw/user6.rules 2>/dev/null || true",
+                "sudo ufw allow from {} to any port 54123 && sudo ufw allow from {} to any port 54124",
                 subnet, subnet
             );
             return FirewallCheckResult {
@@ -107,16 +138,6 @@ pub fn check_firewall_status() -> FirewallCheckResult {
                 recommended_command: Some(cmd),
             };
         }
-    } else if std::path::Path::new("/etc/ufw/ufw.conf").exists() || is_service_active("ufw") {
-        return FirewallCheckResult {
-            is_firewall_active: false,
-            firewall_name: "UFW (Inactive / Disabled)".to_string(),
-            has_issue: false,
-            description:
-                "UFW is installed on your system but disabled (Ports are open and accessible)."
-                    .to_string(),
-            recommended_command: None,
-        };
     }
 
     // 3. Check nftables (Arch / CachyOS / Debian)
@@ -196,11 +217,15 @@ fn check_firewalld_allowed(port: u16) -> bool {
         return true;
     }
 
-    // 2. Rich rules or zone list inspection
+    // 2. Rich rules or zone list inspection (including Fedora Workstation 1025-65535 high-port range)
     if let Ok(output) = Command::new("firewall-cmd").arg("--list-all").output() {
         if output.status.success() {
             let text = String::from_utf8_lossy(&output.stdout);
-            if text.contains(&port_str) || text.contains("54124") {
+            if text.contains(&port_str)
+                || text.contains("54124")
+                || text.contains("1025-65535")
+                || text.contains("1024-65535")
+            {
                 return true;
             }
         }

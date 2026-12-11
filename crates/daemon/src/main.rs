@@ -50,6 +50,8 @@ struct Cli {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     clipboard_history_core::security::apply_process_memory_shield();
     clipboard_history_core::security::lock_process_memory();
+    // Populate display server environment variables single-threaded before building Tokio runtime
+    clipboard_history_core::clipboard::ensure_display_environment();
 
     // High performance constrained Tokio runtime to keep idle RSS < 15MB
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -59,6 +61,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build()?;
 
     runtime.block_on(async_main())
+}
+
+#[cfg(unix)]
+fn acquire_instance_lock(lock_path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::unix::io::AsRawFd;
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent)?;
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        Ok(Some(file))
+    } else {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::WouldBlock || err.raw_os_error() == Some(libc::EAGAIN) {
+            Ok(None)
+        } else {
+            Err(err)
+        }
+    }
 }
 
 async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
@@ -80,44 +109,23 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         env!("CARGO_PKG_VERSION")
     );
 
-    // Early Single-Instance Guard: Probe existing socket before initializing DB or watchers
+    // Atomic Single-Instance Guard via flock BEFORE touching secret.key, token, or socket
     let socket_path = AppConfig::socket_path();
-    if socket_path.exists() {
-        if let Ok(mut stream) = tokio::net::UnixStream::connect(&socket_path).await {
-            if let Some(token) = clipboard_history_core::ipc::IpcClient::get_auth_token() {
-                let _ = clipboard_history_core::ipc::write_message(
-                    &mut stream,
-                    &clipboard_history_core::ipc::IpcRequest::Authenticate { auth_token: token },
-                )
-                .await;
-                let _ = clipboard_history_core::ipc::read_message::<
-                    _,
-                    clipboard_history_core::ipc::IpcResponse,
-                >(&mut stream)
-                .await;
-            }
-
-            if clipboard_history_core::ipc::write_message(
-                &mut stream,
-                &clipboard_history_core::ipc::IpcRequest::GetStatus,
-            )
-            .await
-            .is_ok()
-            {
-                let timeout_res = tokio::time::timeout(
-                    std::time::Duration::from_millis(500),
-                    clipboard_history_core::ipc::read_message::<
-                        _,
-                        clipboard_history_core::ipc::IpcResponse,
-                    >(&mut stream),
-                )
-                .await;
-                if let Ok(Ok(clipboard_history_core::ipc::IpcResponse::Status(_))) = timeout_res {
-                    info!("Active clipboard-history-daemon instance is already running. Exiting cleanly.");
-                    std::process::exit(0);
-                }
-            }
+    let lock_path = socket_path.with_extension("lock");
+    #[cfg(unix)]
+    let _instance_lock = match acquire_instance_lock(&lock_path) {
+        Ok(Some(file)) => file,
+        Ok(None) => {
+            info!("Active clipboard-history-daemon instance already holds lock. Exiting cleanly.");
+            std::process::exit(0);
         }
+        Err(e) => {
+            error!("Failed to acquire daemon instance lock {}: {}", lock_path.display(), e);
+            return Err(Box::new(e));
+        }
+    };
+
+    if socket_path.exists() {
         debug!("Removing stale socket at {}", socket_path.display());
         let _ = std::fs::remove_file(&socket_path);
     }
@@ -211,9 +219,6 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(RwLock::new(std::collections::HashMap::new()));
     let echo_tracker = sync_service::SyncedEchoTracker::new();
 
-    // Ensure display server environment variables are populated (especially for systemd units)
-    clipboard_history_core::clipboard::ensure_display_environment();
-
     // Spawn IPC Socket Server
     let server = DaemonServer::new(
         repo.clone(),
@@ -257,30 +262,60 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let (event_tx, mut event_rx) = mpsc::channel::<RawClipboardEvent>(64);
     let capture_primary = config.general.capture_primary_selection;
 
+    let x11_fallback_notify = if is_wayland {
+        Some(Arc::new(tokio::sync::Notify::new()))
+    } else {
+        None
+    };
+
     // 1. Spawn Wayland watcher unless we are certain this is a pure X11 session
     if is_wayland {
         let tx = event_tx.clone();
+        let notify_opt = x11_fallback_notify.clone();
         tokio::spawn(async move {
-            let mut watcher = WaylandWatcher::new(capture_primary);
+            let mut watcher = match notify_opt {
+                Some(notify) => WaylandWatcher::with_fallback_notify(capture_primary, notify),
+                None => WaylandWatcher::new(capture_primary),
+            };
             if let Err(e) = watcher.run(tx).await {
                 tracing::warn!("Wayland watcher exited: {}", e);
             }
         });
     }
 
-    // 2. Spawn X11 watcher if X11 / Xwayland is available
+    // 2. Spawn X11 watcher immediately on pure X11, or defer on Wayland until wl-paste fails/lacks data-control
     if is_x11 {
         let tx = event_tx.clone();
-        tokio::spawn(async move {
-            let mut watcher = X11Watcher::new(capture_primary);
-            if let Err(e) = watcher.run(tx).await {
-                debug!("X11 watcher exited: {}", e);
+        if is_wayland {
+            if let Some(notify) = x11_fallback_notify {
+                tokio::spawn(async move {
+                    notify.notified().await;
+                    info!("Activating passive XWayland clipboard watcher fallback");
+                    let mut watcher = X11Watcher::new(false);
+                    if let Err(e) = watcher.run(tx).await {
+                        debug!("X11 fallback watcher exited: {}", e);
+                    }
+                });
             }
-        });
+        } else {
+            tokio::spawn(async move {
+                let mut watcher = X11Watcher::new(capture_primary);
+                if let Err(e) = watcher.run(tx).await {
+                    debug!("X11 watcher exited: {}", e);
+                }
+            });
+        }
     }
 
-    // 3. Spawn KDE Klipper D-Bus watcher alongside Wayland/X11 watchers
-    {
+    // 3. Spawn KDE Klipper D-Bus watcher only on KDE Plasma sessions
+    let desktop_env = std::env::var("XDG_CURRENT_DESKTOP")
+        .or_else(|_| std::env::var("DESKTOP_SESSION"))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let should_watch_klipper = desktop_env.contains("kde")
+        || desktop_env.contains("plasma")
+        || std::env::var("KDE_SESSION_VERSION").is_ok();
+    if should_watch_klipper {
         let tx = event_tx.clone();
         tokio::spawn(async move {
             let mut watcher = KlipperWatcher::new();
@@ -293,6 +328,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     // Spawn Shutdown Signal Listener (handles SIGINT and SIGTERM from systemd)
     let shutdown_socket = socket_path.clone();
     let shutdown_token = token_path.clone();
+    let shutdown_lock = lock_path.clone();
+    let shutdown_cfg = Arc::clone(&config_arc);
     tokio::spawn(async move {
         #[cfg(unix)]
         {
@@ -311,12 +348,28 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = tokio::signal::ctrl_c().await;
         }
 
-        info!("Received shutdown signal. Cleaning up socket and authentication token...");
+        let sync_snap = shutdown_cfg.read().await.sync.clone();
+        if sync_snap.enabled {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                peer_discovery::send_offline_beacon(
+                    &sync_snap.device_name,
+                    sync_snap.listen_port,
+                    &sync_snap.peer_addresses,
+                ),
+            )
+            .await;
+        }
+
+        info!("Received shutdown signal. Cleaning up socket, token, and lock...");
         if shutdown_socket.exists() {
             let _ = std::fs::remove_file(shutdown_socket);
         }
         if shutdown_token.exists() {
             let _ = std::fs::remove_file(shutdown_token);
+        }
+        if shutdown_lock.exists() {
+            let _ = std::fs::remove_file(shutdown_lock);
         }
         std::process::exit(0);
     });
@@ -375,8 +428,9 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
 
                     tokio::spawn(async move {
                         use clipboard_history_core::sync::{
-                            clean_ip_address, format_peer_socket_addr, normalize_ip,
-                            read_sync_message_with_pins, send_sync_message, SyncMessage,
+                            clean_ip_address, format_peer_socket_addr, is_public_pairing_pin,
+                            normalize_ip, read_sync_message_with_pins, send_sync_message,
+                            SyncMessage,
                         };
                         use tokio::io::AsyncWriteExt;
 
@@ -389,6 +443,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                             let current_sync = sync_cfg_arc.read().await.sync.clone();
                             let dev_name = current_sync.device_name.clone();
                             let default_pin = current_sync.pairing_pin.clone();
+                            let my_listen_port = current_sync.listen_port;
 
                             let mut candidate_pins: Vec<String> = Vec::new();
                             if let Some(ref sp) = session_pin {
@@ -431,7 +486,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             };
 
-                            if matched_pin != "CH_PAIRING_V1" {
+                            if !is_public_pairing_pin(&matched_pin) {
                                 session_pin = Some(matched_pin.clone());
                             }
 
@@ -441,14 +496,20 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                     origin_device,
                                     pairing_pin: remote_pin,
                                     request_id,
+                                    listen_port: req_port,
                                 } => {
-                                    if current_sync.is_peer_trusted(&clean_ip, &origin_device) {
-                                        let peer_listen_port = tracker_conn
+                                    let peer_listen_port = match req_port {
+                                        Some(p) if p > 0 => p,
+                                        _ => tracker_conn
                                             .get_port_for_ip(&clean_ip)
                                             .await
-                                            .unwrap_or(54123);
-                                        let peer_listen_addr =
-                                            format_peer_socket_addr(&clean_ip, peer_listen_port);
+                                            .unwrap_or(54123),
+                                    };
+                                    let peer_listen_addr =
+                                        format_peer_socket_addr(&clean_ip, peer_listen_port);
+
+                                    // Auto-reconfirm ONLY if this exact IP is already trusted
+                                    if current_sync.is_peer_trusted(&clean_ip, "") {
                                         tracker_conn
                                             .add_or_update(
                                                 peer_listen_addr.clone(),
@@ -471,6 +532,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                             accepted: true,
                                             device_name: dev_name.clone(),
                                             message: "Already paired".to_string(),
+                                            pairing_pin: Some(default_pin.clone()),
+                                            listen_port: Some(my_listen_port),
                                         };
                                         let _ =
                                             send_sync_message(&mut writer, "CH_PAIRING_V1", &resp)
@@ -479,20 +542,13 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                         break;
                                     }
 
-                                    let peer_listen_port = tracker_conn
-                                        .get_port_for_ip(&clean_ip)
-                                        .await
-                                        .unwrap_or(54123);
-                                    let display_addr =
-                                        format_peer_socket_addr(&clean_ip, peer_listen_port);
-
                                     let (resp_tx, resp_rx) =
                                         tokio::sync::oneshot::channel::<bool>();
                                     let req_info =
                                         clipboard_history_core::ipc::PendingPairingInfo {
                                             request_id: request_id.clone(),
                                             device_name: origin_device.clone(),
-                                            peer_address: display_addr,
+                                            peer_address: peer_listen_addr.clone(),
                                             desktop_notification_active: false,
                                         };
                                     {
@@ -567,13 +623,6 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                             "Pairing accepted for peer '{}' ({})",
                                             origin_device, clean_ip
                                         );
-                                        let peer_listen_port = tracker_conn
-                                            .get_port_for_ip(&clean_ip)
-                                            .await
-                                            .unwrap_or(54123);
-                                        let peer_listen_addr =
-                                            format_peer_socket_addr(&clean_ip, peer_listen_port);
-
                                         tracker_conn
                                             .add_or_update(
                                                 peer_listen_addr.clone(),
@@ -596,6 +645,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                             accepted: true,
                                             device_name: dev_name.clone(),
                                             message: "Pairing accepted".to_string(),
+                                            pairing_pin: Some(default_pin.clone()),
+                                            listen_port: Some(my_listen_port),
                                         };
                                         let _ =
                                             send_sync_message(&mut writer, "CH_PAIRING_V1", &resp)
@@ -613,6 +664,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                             device_name: dev_name.clone(),
                                             message: "Pairing request rejected or timed out"
                                                 .to_string(),
+                                            pairing_pin: None,
+                                            listen_port: None,
                                         };
                                         let _ =
                                             send_sync_message(&mut writer, "CH_PAIRING_V1", &resp)
@@ -623,31 +676,56 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
 
                                 SyncMessage::UnpairRequest { origin_device } => {
-                                    let clean_origin_ip = clean_ip.clone();
+                                    let sender_known = authenticated
+                                        || !is_public_pairing_pin(&matched_pin)
+                                        || current_sync.is_peer_trusted(&clean_ip, &origin_device);
+                                    if !sender_known {
+                                        tracing::warn!(
+                                            "Rejected unauthenticated UnpairRequest from untrusted host '{}' ({})",
+                                            origin_device,
+                                            clean_ip
+                                        );
+                                        let _ = writer.shutdown().await;
+                                        break;
+                                    }
+
+                                    // Clean up any matching pending pairing prompt as well
                                     {
-                                        let mut cfg = sync_cfg_arc.write().await;
-                                        cfg.sync.trusted_peers.retain(|p| {
-                                            let p_clean = clean_ip_address(p);
-                                            p_clean != clean_origin_ip
-                                                && (origin_device.is_empty() || p != &origin_device)
-                                        });
-                                        cfg.sync.peer_addresses.retain(|p| {
-                                            let p_clean = clean_ip_address(p);
-                                            p_clean != clean_origin_ip
-                                                && (origin_device.is_empty() || p != &origin_device)
-                                        });
-                                        cfg.sync.peer_pins.remove(&clean_origin_ip);
-                                        if !origin_device.is_empty() {
-                                            cfg.sync.peer_pins.remove(&origin_device);
+                                        let mut map = pending_pairings_conn.write().await;
+                                        let to_remove: Vec<String> = map
+                                            .iter()
+                                            .filter_map(|(id, item)| {
+                                                if item.info.device_name == origin_device
+                                                    || clean_ip_address(&item.info.peer_address)
+                                                        == clean_ip
+                                                {
+                                                    Some(id.clone())
+                                                } else {
+                                                    None
+                                                }
+                                            })
+                                            .collect();
+                                        for id in to_remove {
+                                            if let Some(item) = map.remove(&id) {
+                                                let _ = item.tx.send(false);
+                                                if let Some(nid) = item.notif_id {
+                                                    tokio::spawn(async move {
+                                                        notification::close_notification(nid).await;
+                                                    });
+                                                }
+                                            }
                                         }
-                                        let _ = cfg.save(AppConfig::config_path());
                                     }
-                                    tracker_conn.remove_peer(&clean_ip).await;
-                                    if !origin_device.is_empty() {
-                                        tracker_conn.remove_peer(&origin_device).await;
-                                    }
+
+                                    sync_service::purge_local_peer(
+                                        &sync_cfg_arc,
+                                        &tracker_conn,
+                                        &[clean_ip.clone(), origin_device.clone()],
+                                    )
+                                    .await;
+
                                     info!(
-                                        "Peer '{}' ({}) requested unpairing. Removed from trusted_peers, peer_addresses, and peer_pins.",
+                                        "Peer '{}' ({}) requested unpairing (or uninstalled). Removed all local pairing state.",
                                         origin_device, clean_ip
                                     );
 
@@ -655,8 +733,12 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                         success: true,
                                         message: "Unpaired successfully".to_string(),
                                     };
-                                    let _ = send_sync_message(&mut writer, "CH_PAIRING_V1", &resp)
-                                        .await;
+                                    let reply_pin = if !is_public_pairing_pin(&matched_pin) {
+                                        matched_pin.as_str()
+                                    } else {
+                                        "CH_PAIRING_V1"
+                                    };
+                                    let _ = send_sync_message(&mut writer, reply_pin, &resp).await;
                                     let _ = writer.shutdown().await;
                                     break;
                                 }
@@ -665,19 +747,52 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                     device_name: remote_dev,
                                     ..
                                 } => {
-                                    let reply_pin = if matched_pin != "CH_PAIRING_V1" {
-                                        matched_pin.clone()
-                                    } else {
-                                        current_sync.pin_for_peer(&clean_ip, &remote_dev)
-                                    };
                                     let is_trusted =
                                         current_sync.is_peer_trusted(&clean_ip, &remote_dev);
-                                    if is_trusted && matched_pin != "CH_PAIRING_V1" {
+                                    if is_trusted && !is_public_pairing_pin(&matched_pin) {
                                         authenticated = true;
-                                        session_pin = Some(reply_pin.clone());
+                                        session_pin = Some(matched_pin.clone());
+                                        let peer_port = tracker_conn
+                                            .get_port_for_ip(&clean_ip)
+                                            .await
+                                            .unwrap_or(my_listen_port);
+                                        let peer_listen_addr =
+                                            format_peer_socket_addr(&clean_ip, peer_port);
+                                        tracker_conn
+                                            .add_or_update(
+                                                peer_listen_addr.clone(),
+                                                remote_dev.clone(),
+                                            )
+                                            .await;
+
+                                        // Persist peer name & handle DHCP IP change cleanly for trusted peers
+                                        if current_sync.name_for_peer(&clean_ip).as_deref()
+                                            != Some(remote_dev.as_str())
+                                            || !current_sync.is_peer_trusted(&clean_ip, "")
+                                        {
+                                            let mut cfg = sync_cfg_arc.write().await;
+                                            cfg.sync.set_peer_name(&clean_ip, &remote_dev);
+                                            if !current_sync.is_peer_trusted(&clean_ip, "")
+                                                && !remote_dev.is_empty()
+                                            {
+                                                if !cfg.sync.trusted_peers.contains(&clean_ip) {
+                                                    cfg.sync.trusted_peers.push(clean_ip.clone());
+                                                }
+                                                if !cfg
+                                                    .sync
+                                                    .peer_addresses
+                                                    .iter()
+                                                    .any(|p| clean_ip_address(p) == clean_ip)
+                                                {
+                                                    cfg.sync.peer_addresses.push(peer_listen_addr);
+                                                }
+                                            }
+                                            let _ = cfg.save(AppConfig::config_path());
+                                        }
+
                                         let _ = send_sync_message(
                                             &mut writer,
-                                            &reply_pin,
+                                            &matched_pin,
                                             &SyncMessage::AuthResponse {
                                                 success: true,
                                                 device_name: dev_name.clone(),
@@ -686,6 +801,11 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                         )
                                         .await;
                                     } else {
+                                        let reply_pin = if !is_public_pairing_pin(&matched_pin) {
+                                            matched_pin.clone()
+                                        } else {
+                                            current_sync.pin_for_peer(&clean_ip, &remote_dev)
+                                        };
                                         let _ = send_sync_message(
                                             &mut writer,
                                             &reply_pin,
@@ -709,12 +829,22 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                     origin_device,
                                     limit,
                                 } => {
-                                    let is_trusted =
-                                        current_sync.is_peer_trusted(&clean_ip, &origin_device);
-                                    if is_trusted || authenticated {
+                                    let is_trusted = !is_public_pairing_pin(&matched_pin)
+                                        && current_sync.is_peer_trusted(&clean_ip, &origin_device);
+                                    if authenticated || is_trusted {
                                         let reply_pin = session_pin.clone().unwrap_or_else(|| {
                                             current_sync.pin_for_peer(&clean_ip, &origin_device)
                                         });
+                                        let peer_port = tracker_conn
+                                            .get_port_for_ip(&clean_ip)
+                                            .await
+                                            .unwrap_or(my_listen_port);
+                                        tracker_conn
+                                            .add_or_update(
+                                                format_peer_socket_addr(&clean_ip, peer_port),
+                                                origin_device.clone(),
+                                            )
+                                            .await;
                                         let (enc_enabled, max_entries) = {
                                             let c = sync_cfg_arc.read().await;
                                             (c.security.encryption_enabled, c.general.max_entries)
@@ -732,6 +862,13 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                         )
                                         .await;
                                         let _ = sync_repo.evict_capacity(max_entries);
+                                    } else {
+                                        tracing::warn!(
+                                            "Rejected unauthenticated HistorySyncRequest from '{}' ({})",
+                                            origin_device,
+                                            peer_addr
+                                        );
+                                        break;
                                     }
                                 }
 
@@ -754,9 +891,9 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                     thumbnail_payload,
                                     is_history_batch,
                                 } => {
-                                    let is_trusted =
-                                        current_sync.is_peer_trusted(&clean_ip, &origin_device);
-                                    if !is_trusted && !authenticated {
+                                    let is_trusted = !is_public_pairing_pin(&matched_pin)
+                                        && current_sync.is_peer_trusted(&clean_ip, &origin_device);
+                                    if !authenticated && !is_trusted {
                                         tracing::warn!(
                                             "Rejected unauthenticated EntrySync from untrusted peer '{}' ({})",
                                             origin_device,
@@ -764,6 +901,16 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                         );
                                         break;
                                     }
+                                    let peer_port = tracker_conn
+                                        .get_port_for_ip(&clean_ip)
+                                        .await
+                                        .unwrap_or(my_listen_port);
+                                    tracker_conn
+                                        .add_or_update(
+                                            format_peer_socket_addr(&clean_ip, peer_port),
+                                            origin_device.clone(),
+                                        )
+                                        .await;
                                     let enc_enabled =
                                         sync_cfg_arc.read().await.security.encryption_enabled;
                                     let _ = sync_service::handle_incoming_entry_sync(
@@ -784,9 +931,9 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                     origin_device,
                                     include_pinned,
                                 } => {
-                                    let is_trusted =
-                                        current_sync.is_peer_trusted(&clean_ip, &origin_device);
-                                    if !is_trusted && !authenticated {
+                                    let is_trusted = !is_public_pairing_pin(&matched_pin)
+                                        && current_sync.is_peer_trusted(&clean_ip, &origin_device);
+                                    if !authenticated && !is_trusted {
                                         tracing::warn!(
                                             "Rejected unauthenticated ClearHistorySync from untrusted peer '{}' ({})",
                                             origin_device,
@@ -812,9 +959,9 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                                     blob_payload,
                                     thumbnail_payload,
                                 } => {
-                                    let is_trusted =
-                                        current_sync.is_peer_trusted(&clean_ip, &origin_device);
-                                    if !is_trusted && !authenticated {
+                                    let is_trusted = !is_public_pairing_pin(&matched_pin)
+                                        && current_sync.is_peer_trusted(&clean_ip, &origin_device);
+                                    if !authenticated && !is_trusted {
                                         tracing::warn!(
                                             "Rejected unauthenticated PinSync from untrusted peer '{}' ({})",
                                             origin_device,
@@ -858,7 +1005,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
 
                                 SyncMessage::Ping => {
                                     if !authenticated
-                                        && !current_sync.is_peer_trusted(&clean_ip, "")
+                                        && (is_public_pairing_pin(&matched_pin)
+                                            || !current_sync.is_peer_trusted(&clean_ip, ""))
                                     {
                                         break;
                                     }
@@ -999,23 +1147,92 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        // 1. Query active window once per event (offloaded with 300ms timeout)
-        let detector_clone = Arc::clone(&window_focus_detector);
-        let active_win = match tokio::time::timeout(
-            std::time::Duration::from_millis(300),
-            tokio::task::spawn_blocking(move || detector_clone.get_active_window_info()),
-        )
-        .await
+        // 1. Password Manager & Sensitive MIME check (cheap in-memory check before focus detection)
+        if current_cfg.security.ignore_password_managers
+            && PasswordManagerGuard::is_sensitive_mime(&event.mime_types)
         {
-            Ok(Ok(info)) => info,
-            Ok(Err(e)) => {
-                debug!("Window focus task join error: {}", e);
-                None
+            info!("Ignored clipboard entry flagged by password manager");
+            continue;
+        }
+
+        // 2. Early echo & duplicate suppression BEFORE expensive WindowFocusDetector subprocesses
+        let mut precomputed_text_hashes: Option<(String, String)> = None;
+        let mut precomputed_img_hash: Option<String> = None;
+
+        if let Some(ref text) = event.text {
+            if text.trim().is_empty() {
+                continue;
             }
-            Err(_) => {
-                debug!("Window focus detection timed out after 300ms");
-                None
+            if !circuit_breaker.allow_payload_size(text.len()) {
+                continue;
             }
+            let raw_hash = BlobStore::compute_hash(text.as_bytes());
+            let trimmed_nl = text.trim_end_matches(['\r', '\n']);
+            let norm_hash = BlobStore::compute_hash(trimmed_nl.as_bytes());
+
+            if echo_tracker.is_echo(&raw_hash).await
+                || (norm_hash != raw_hash && echo_tracker.is_echo(&norm_hash).await)
+            {
+                debug!("Skipping broadcast of locally injected synced text entry");
+                continue;
+            }
+            if is_recent_duplicate(&mut recent_captures, &raw_hash)
+                || (norm_hash != raw_hash && is_recent_duplicate(&mut recent_captures, &norm_hash))
+            {
+                debug!("Skipping duplicate capture from concurrent clipboard watchers");
+                continue;
+            }
+            precomputed_text_hashes = Some((raw_hash, norm_hash));
+        } else if let Some(ref image_bytes) = event.image_data {
+            if !circuit_breaker.allow_payload_size(image_bytes.len()) {
+                continue;
+            }
+            let plain_hash = BlobStore::compute_hash(image_bytes);
+            if echo_tracker.is_echo(&plain_hash).await {
+                debug!("Skipping broadcast of locally injected synced image");
+                continue;
+            }
+            if is_recent_duplicate(&mut recent_captures, &plain_hash) {
+                debug!("Skipping duplicate image capture from concurrent clipboard watchers");
+                continue;
+            }
+            precomputed_img_hash = Some(plain_hash);
+        } else {
+            continue;
+        }
+
+        // 3. Query active window once per genuinely new event (offloaded with 300ms timeout)
+        let needs_focus_check = (current_cfg.security.ignore_incognito_windows
+            && !current_cfg.security.incognito_window_patterns.is_empty())
+            || match current_cfg.security.app_filter_mode {
+                clipboard_history_core::config::AppFilterMode::Blacklist => {
+                    !current_cfg.security.app_filter_list.is_empty()
+                        || !current_cfg.security.ignored_window_classes.is_empty()
+                }
+                clipboard_history_core::config::AppFilterMode::Whitelist => {
+                    !current_cfg.security.app_filter_list.is_empty()
+                }
+            };
+        let active_win = if needs_focus_check {
+            let detector_clone = Arc::clone(&window_focus_detector);
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(300),
+                tokio::task::spawn_blocking(move || detector_clone.get_active_window_info()),
+            )
+            .await
+            {
+                Ok(Ok(info)) => info,
+                Ok(Err(e)) => {
+                    debug!("Window focus task join error: {}", e);
+                    None
+                }
+                Err(_) => {
+                    debug!("Window focus detection timed out after 300ms");
+                    None
+                }
+            }
+        } else {
+            None
         };
         let active_class = active_win.as_ref().map(|(_, c)| c.as_str());
 
@@ -1036,15 +1253,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        // 2. Password Manager & Sensitive MIME check (adjustable in settings)
-        if current_cfg.security.ignore_password_managers
-            && PasswordManagerGuard::is_sensitive_mime(&event.mime_types)
-        {
-            info!("Ignored clipboard entry flagged by password manager");
-            continue;
-        }
-
-        // 3. Application Filter check (Blacklist or Whitelist)
+        // 4. Application Filter check (Blacklist or Whitelist)
         let source_app = event.source_app.as_deref().or(active_class);
 
         if !current_cfg
@@ -1058,24 +1267,13 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
 
-        // 4. Process Text / HTML / UriList
+        // 5. Process Text / HTML / UriList
         if let Some(mut text) = event.text {
-            if text.trim().is_empty() {
-                continue;
-            }
-
-            let raw_hash = BlobStore::compute_hash(text.as_bytes());
-
-            // Check echo BEFORE UrlCleaner so synced URLs still suppress echo properly
-            if echo_tracker.is_echo(&raw_hash).await {
-                debug!("Skipping broadcast of locally injected synced text entry");
-                continue;
-            }
-
-            if is_recent_duplicate(&mut recent_captures, &raw_hash) {
-                debug!("Skipping duplicate capture from concurrent clipboard watchers");
-                continue;
-            }
+            let (raw_hash, norm_hash) = precomputed_text_hashes.unwrap_or_else(|| {
+                let r = BlobStore::compute_hash(text.as_bytes());
+                let n = BlobStore::compute_hash(text.trim_end_matches(['\r', '\n']).as_bytes());
+                (r, n)
+            });
 
             // Automatic URL De-Tracker & Privacy Cleaner if enabled in settings
             if current_cfg.security.auto_clean_tracking_urls {
@@ -1112,6 +1310,9 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             record_recent_capture(&mut recent_captures, raw_hash.clone());
+            if norm_hash != raw_hash {
+                record_recent_capture(&mut recent_captures, norm_hash);
+            }
             if hash != raw_hash {
                 record_recent_capture(&mut recent_captures, hash.clone());
             }
@@ -1185,20 +1386,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 })
                 .await;
         } else if let Some(image_bytes) = event.image_data {
-            if !circuit_breaker.allow_payload_size(image_bytes.len()) {
-                continue;
-            }
-
-            // Check if this image was an echo or a recent duplicate
-            let plain_hash = BlobStore::compute_hash(&image_bytes);
-            if echo_tracker.is_echo(&plain_hash).await {
-                debug!("Skipping broadcast of locally injected synced image");
-                continue;
-            }
-            if is_recent_duplicate(&mut recent_captures, &plain_hash) {
-                debug!("Skipping duplicate image capture from concurrent clipboard watchers");
-                continue;
-            }
+            let plain_hash = precomputed_img_hash
+                .unwrap_or_else(|| BlobStore::compute_hash(&image_bytes));
             record_recent_capture(&mut recent_captures, plain_hash.clone());
 
             let blob_store_clone = blob_store.clone();
@@ -1347,6 +1536,7 @@ fn update_paired_peer_config(
     if !origin_device.is_empty() && !cfg.sync.trusted_peers.iter().any(|p| p == origin_device) {
         cfg.sync.trusted_peers.push(origin_device.to_string());
     }
+    cfg.sync.set_peer_name(clean_ip, origin_device);
     cfg.sync
         .peer_addresses
         .retain(|p| clipboard_history_core::sync::clean_ip_address(p) != clean_ip);
@@ -1446,11 +1636,14 @@ async fn flush_micro_batch(
                 broadcast_to_peers(
                     &current_cfg.sync,
                     &entry,
-                    repo,
-                    blob_store,
-                    crypto,
-                    current_cfg.security.encryption_enabled,
                     &active_peers,
+                    BroadcastStorageContext {
+                        repo,
+                        blob_store,
+                        crypto,
+                        encryption_enabled: current_cfg.security.encryption_enabled,
+                        cleanup: Some((Arc::clone(config), peer_tracker.clone())),
+                    },
                 );
             }
         }
@@ -1464,15 +1657,27 @@ async fn flush_micro_batch(
     }
 }
 
+struct BroadcastStorageContext<'a> {
+    repo: &'a SqliteRepository,
+    blob_store: &'a BlobStore,
+    crypto: &'a CryptoEngine,
+    encryption_enabled: bool,
+    cleanup: Option<(Arc<RwLock<AppConfig>>, PeerTracker)>,
+}
+
 fn broadcast_to_peers(
     cfg: &clipboard_history_core::config::SyncConfig,
     entry: &ClipboardEntry,
-    repo: &SqliteRepository,
-    blob_store: &BlobStore,
-    crypto: &CryptoEngine,
-    encryption_enabled: bool,
     known_peers: &[(String, String)],
+    ctx: BroadcastStorageContext<'_>,
 ) {
+    let BroadcastStorageContext {
+        repo,
+        blob_store,
+        crypto,
+        encryption_enabled,
+        cleanup,
+    } = ctx;
     if !cfg.enabled {
         return;
     }
@@ -1504,7 +1709,7 @@ fn broadcast_to_peers(
         is_history_batch: false,
     };
 
-    sync_service::broadcast_sync_message(cfg, known_peers, msg);
+    sync_service::broadcast_sync_message_tracked(cfg, known_peers, msg, cleanup);
 }
 
 #[cfg(test)]

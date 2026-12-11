@@ -15,6 +15,26 @@ pub async fn handle_toggle(_socket_path: &Path) {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
 
+    // Explicitly preserve compositor activation tokens for Wayland / X11 raise on toggle
+    let act_token = std::env::var("XDG_ACTIVATION_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let startup_id = std::env::var("DESKTOP_STARTUP_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if let Some(ref tok) = act_token {
+        cmd.env("XDG_ACTIVATION_TOKEN", tok);
+        if startup_id.is_none() {
+            cmd.env("DESKTOP_STARTUP_ID", tok);
+        }
+    }
+    if let Some(ref sid) = startup_id {
+        cmd.env("DESKTOP_STARTUP_ID", sid);
+    }
+
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -31,7 +51,7 @@ pub async fn handle_toggle(_socket_path: &Path) {
     }
 }
 
-pub async fn handle_status(socket_path: &Path) {
+pub async fn handle_status(socket_path: &Path) -> bool {
     let req = IpcRequest::GetStatus;
     match IpcClient::send_request(socket_path, &req).await {
         Ok(IpcResponse::Status(status)) => {
@@ -57,8 +77,12 @@ pub async fn handle_status(socket_path: &Path) {
                 status.db_size_bytes as f64 / 1024.0
             );
             println!("Socket Path    : {}", socket_path.display());
+            true
         }
-        Ok(IpcResponse::Error(e)) => eprintln!("Error: {}", e),
+        Ok(IpcResponse::Error(e)) => {
+            eprintln!("Error: {}", e);
+            false
+        }
         Err(_) => {
             super::print_daemon_offline_error();
             let diag = clipboard_history_core::service::collect_diagnostics().await;
@@ -66,8 +90,12 @@ pub async fn handle_status(socket_path: &Path) {
                 "\nService info: systemd_active={}, unit_status={}",
                 diag.is_active_in_systemd, diag.systemd_unit_status
             );
+            false
         }
-        _ => eprintln!("Unexpected response"),
+        _ => {
+            eprintln!("Unexpected response");
+            false
+        }
     }
 }
 
@@ -103,28 +131,32 @@ pub enum DaemonAction {
     Status,
 }
 
-pub async fn handle_daemon(action: Option<DaemonAction>, socket_path: &Path) {
+pub async fn handle_daemon(action: Option<DaemonAction>, socket_path: &Path) -> bool {
     match action {
         Some(DaemonAction::Start) | None => start_daemon(socket_path).await,
-        Some(DaemonAction::Stop) => stop_daemon(socket_path).await,
+        Some(DaemonAction::Stop) => {
+            stop_daemon(socket_path).await;
+            true
+        }
         Some(DaemonAction::Restart) => restart_daemon(socket_path).await,
         Some(DaemonAction::Status) => handle_status(socket_path).await,
     }
 }
 
-async fn start_daemon(socket_path: &Path) {
+async fn start_daemon(socket_path: &Path) -> bool {
     // Check if already running
     if let Ok(IpcResponse::Status(_)) =
         IpcClient::send_request(socket_path, &IpcRequest::GetStatus).await
     {
         println!("✓ Clipboard History Daemon is already running and active.");
-        return;
+        return true;
     }
 
     println!("Starting clipboard-history-daemon...");
     match clipboard_history_core::service::smart_start_daemon().await {
         Ok(_) => {
             println!("✓ Clipboard History Daemon successfully started.");
+            true
         }
         Err(err) => {
             eprintln!("❌ Failed to start clipboard-history-daemon.\n");
@@ -136,6 +168,7 @@ async fn start_daemon(socket_path: &Path) {
             eprintln!(
                 "  2. Or run manually in foreground to inspect errors: clipboard-history-daemon"
             );
+            false
         }
     }
 }
@@ -149,18 +182,26 @@ async fn stop_daemon(socket_path: &Path) {
     }
 
     let _ = Command::new("pkill")
-        .args(["-f", "clipboard-history-daemon"])
+        .args(["-x", "clipboard-history-daemon"])
         .status();
 
     if socket_path.exists() {
         let _ = std::fs::remove_file(socket_path);
     }
+    let token_path = clipboard_history_core::config::AppConfig::auth_token_path();
+    if token_path.exists() {
+        let _ = std::fs::remove_file(token_path);
+    }
+    let lock_path = socket_path.with_extension("lock");
+    if lock_path.exists() {
+        let _ = std::fs::remove_file(lock_path);
+    }
 
     println!("✓ Clipboard History Daemon stopped.");
 }
 
-async fn restart_daemon(socket_path: &Path) {
+async fn restart_daemon(socket_path: &Path) -> bool {
     stop_daemon(socket_path).await;
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    start_daemon(socket_path).await;
+    start_daemon(socket_path).await
 }

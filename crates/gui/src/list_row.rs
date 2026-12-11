@@ -137,32 +137,44 @@ impl EntryRow {
         card_box.append(&actions_col);
 
         let container = card_box;
-        // 3. Hover Tooltip with Metadata (Character/Line count or Dimensions/Size)
-        let tooltip_text = match entry.entry_type {
-            EntryType::Image => {
-                if !entry.preview.is_empty() {
-                    entry.preview.clone()
-                } else {
-                    format!("Image • {:.1} KB", (entry.size_bytes as f64) / 1024.0)
+        // 3. Hover Tooltip computed lazily so populating 50-100 rows never blocks typing
+        let tooltip_entry_type = entry.entry_type;
+        let tooltip_preview = entry.preview.clone();
+        let tooltip_text_content = entry.text_content.clone();
+        let tooltip_size_bytes = entry.size_bytes;
+        row.set_has_tooltip(true);
+        row.connect_query_tooltip(move |_row, _x, _y, _keyboard_mode, tooltip| {
+            let text = match tooltip_entry_type {
+                EntryType::Image => {
+                    if !tooltip_preview.is_empty() {
+                        tooltip_preview.clone()
+                    } else {
+                        format!("Image • {:.1} KB", (tooltip_size_bytes as f64) / 1024.0)
+                    }
                 }
-            }
-            _ => {
-                let kind_label = if entry.entry_type == EntryType::Code {
-                    "Code Snippet"
-                } else {
-                    "Text"
-                };
-                let text = entry.text_content.as_deref().unwrap_or(&entry.preview);
-                if text.len() <= 65_536 {
-                    let chars = text.chars().count();
-                    let lines = text.lines().count();
-                    format!("{} • {} characters • {} lines", kind_label, chars, lines)
-                } else {
-                    format!("{} • {}", kind_label, format_payload_size(entry.size_bytes))
+                _ => {
+                    let kind_label = if tooltip_entry_type == EntryType::Code {
+                        "Code Snippet"
+                    } else {
+                        "Text"
+                    };
+                    let body = tooltip_text_content.as_deref().unwrap_or(&tooltip_preview);
+                    if body.len() <= 65_536 {
+                        let chars = body.chars().count();
+                        let lines = body.lines().count();
+                        format!("{} • {} characters • {} lines", kind_label, chars, lines)
+                    } else {
+                        format!(
+                            "{} • {}",
+                            kind_label,
+                            format_payload_size(tooltip_size_bytes)
+                        )
+                    }
                 }
-            }
-        };
-        row.set_tooltip_text(Some(&tooltip_text));
+            };
+            tooltip.set_text(Some(&text));
+            true
+        });
 
         row.set_child(Some(&container));
 

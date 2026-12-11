@@ -135,7 +135,7 @@ Restart=on-failure
 RestartSec=2s
 Environment=RUST_LOG=info
 Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
-PassEnvironment=WAYLAND_DISPLAY DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XAUTHORITY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK KDE_SESSION_VERSION XDG_SESSION_DESKTOP
+PassEnvironment=WAYLAND_DISPLAY DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XAUTHORITY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK KDE_SESSION_VERSION XDG_SESSION_DESKTOP YDOTOOL_SOCKET
 Slice=app.slice
 TimeoutStopSec=5s
 UMask=0077
@@ -144,7 +144,7 @@ UMask=0077
 LockPersonality=true
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target
 "#,
         exec_start
     );
@@ -285,9 +285,32 @@ impl DaemonDiagnostic {
     }
 }
 
+async fn run_async_command_output(program: &str, args: &[&str]) -> Option<std::process::Output> {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    tokio::time::timeout(Duration::from_secs(2), cmd.output())
+        .await
+        .ok()
+        .and_then(|res| res.ok())
+}
+
+async fn run_async_command_status(program: &str, args: &[&str]) {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), cmd.status()).await;
+}
+
 /// Collects full system and daemon diagnostic information.
 pub async fn collect_diagnostics() -> DaemonDiagnostic {
-    crate::clipboard::ensure_display_environment();
+    crate::clipboard::ensure_display_environment_async(false).await;
     let socket_path = AppConfig::socket_path();
     let socket_exists = socket_path.exists();
     let socket_responsive = if socket_exists {
@@ -309,9 +332,11 @@ pub async fn collect_diagnostics() -> DaemonDiagnostic {
     let mut systemd_unit_status = "unknown".to_string();
 
     if systemd_available {
-        if let Ok(output) = Command::new("systemctl")
-            .args(["--user", "is-active", "clipboard-history.service"])
-            .output()
+        if let Some(output) = run_async_command_output(
+            "systemctl",
+            &["--user", "is-active", "clipboard-history.service"],
+        )
+        .await
         {
             let status_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
             is_active_in_systemd = status_str == "active";
@@ -325,16 +350,18 @@ pub async fn collect_diagnostics() -> DaemonDiagnostic {
 
     let mut recent_logs = Vec::new();
     if systemd_available {
-        if let Ok(output) = Command::new("journalctl")
-            .args([
+        if let Some(output) = run_async_command_output(
+            "journalctl",
+            &[
                 "--user",
                 "-u",
                 "clipboard-history.service",
                 "-n",
                 "20",
                 "--no-pager",
-            ])
-            .output()
+            ],
+        )
+        .await
         {
             let text = String::from_utf8_lossy(&output.stdout);
             recent_logs = text
@@ -355,25 +382,47 @@ pub async fn collect_diagnostics() -> DaemonDiagnostic {
         socket_path,
         socket_exists,
         socket_responsive,
-        wayland_display: std::env::var("WAYLAND_DISPLAY").ok(),
-        x11_display: std::env::var("DISPLAY").ok(),
-        session_type: std::env::var("XDG_SESSION_TYPE").ok(),
-        desktop_session: std::env::var("XDG_CURRENT_DESKTOP").ok(),
+        wayland_display: crate::clipboard::resolved_env_var("WAYLAND_DISPLAY"),
+        x11_display: crate::clipboard::resolved_env_var("DISPLAY"),
+        session_type: crate::clipboard::resolved_env_var("XDG_SESSION_TYPE"),
+        desktop_session: crate::clipboard::resolved_env_var("XDG_CURRENT_DESKTOP"),
         recent_logs,
         wl_paste_available: which::which("wl-paste").is_ok(),
     }
 }
 
+async fn verify_daemon_ready() -> Option<IpcClient> {
+    let client = IpcClient::connect().await.ok()?;
+    match client.send(&crate::ipc::IpcRequest::GetStatus).await {
+        Ok(crate::ipc::IpcResponse::Status(_)) => Some(client),
+        _ => None,
+    }
+}
+
 /// Intelligent daemon starter:
-/// 1. Verifies if already running via IPC.
-/// 2. Cleans up stale sockets.
-/// 3. Ensures display server variables are imported.
-/// 4. Auto-installs and starts systemd user service if systemctl is available.
-/// 5. Automatically falls back to detached standalone process if systemd fails.
-/// 6. Polls IPC with a progressive retry loop (up to 3 seconds).
+/// 1. Verifies if already running via authenticated IPC GetStatus.
+/// 2. Serializes concurrent start attempts with a process-wide async mutex.
+/// 3. Cleans up stale sockets.
+/// 4. Ensures display server variables are imported.
+/// 5. Auto-installs and starts systemd user service if systemctl is available.
+/// 6. Automatically falls back to detached standalone process if systemd fails.
+/// 7. Polls IPC with a progressive retry loop.
 pub async fn smart_start_daemon() -> Result<IpcClient, String> {
-    // 1. Check if already responding
-    if let Ok(client) = IpcClient::connect().await {
+    static START_DAEMON_MUTEX: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+        std::sync::OnceLock::new();
+
+    // 1. Fast path: check if already responding
+    if let Some(client) = verify_daemon_ready().await {
+        return Ok(client);
+    }
+
+    let _start_guard = START_DAEMON_MUTEX
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+
+    // Re-check after acquiring lock in case another caller just started it
+    if let Some(client) = verify_daemon_ready().await {
         return Ok(client);
     }
 
@@ -381,17 +430,18 @@ pub async fn smart_start_daemon() -> Result<IpcClient, String> {
     let socket_path = AppConfig::socket_path();
     cleanup_stale_socket(&socket_path).await;
 
-    // 3. Ensure display environment is populated
-    crate::clipboard::ensure_display_environment();
+    // 3. Ensure display environment is populated without blocking async worker threads
+    crate::clipboard::ensure_display_environment_async(false).await;
 
     // 4. Try systemd user service if systemctl is installed
     if which::which("systemctl").is_ok() {
-        // Auto-install unit if missing
-        let _ = ensure_systemd_unit_installed();
+        // Auto-install unit if missing (blocking Command::status inside spawn_blocking)
+        let _ = tokio::task::spawn_blocking(ensure_systemd_unit_installed).await;
 
         // Import graphical session environment variables into systemd user manager
-        let _ = Command::new("systemctl")
-            .args([
+        run_async_command_status(
+            "systemctl",
+            &[
                 "--user",
                 "import-environment",
                 "WAYLAND_DISPLAY",
@@ -403,27 +453,35 @@ pub async fn smart_start_daemon() -> Result<IpcClient, String> {
                 "SWAYSOCK",
                 "KDE_SESSION_VERSION",
                 "XDG_SESSION_DESKTOP",
-            ])
-            .status();
+                "YDOTOOL_SOCKET",
+            ],
+        )
+        .await;
 
         // Reset failed state in case service hit systemd rate-limit
-        let _ = Command::new("systemctl")
-            .args(["--user", "reset-failed", "clipboard-history.service"])
-            .status();
+        run_async_command_status(
+            "systemctl",
+            &["--user", "reset-failed", "clipboard-history.service"],
+        )
+        .await;
 
         // Enable for autostart on login and restart service
-        let _ = Command::new("systemctl")
-            .args(["--user", "enable", "clipboard-history.service"])
-            .status();
+        run_async_command_status(
+            "systemctl",
+            &["--user", "enable", "clipboard-history.service"],
+        )
+        .await;
 
-        let _ = Command::new("systemctl")
-            .args(["--user", "restart", "clipboard-history.service"])
-            .status();
+        run_async_command_status(
+            "systemctl",
+            &["--user", "restart", "clipboard-history.service"],
+        )
+        .await;
 
         // Wait up to 2.5 seconds with 100ms intervals
         for _ in 0..25 {
             tokio::time::sleep(Duration::from_millis(100)).await;
-            if let Ok(client) = IpcClient::connect().await {
+            if let Some(client) = verify_daemon_ready().await {
                 info!("Successfully connected to daemon via systemd user service.");
                 return Ok(client);
             }
@@ -437,7 +495,8 @@ pub async fn smart_start_daemon() -> Result<IpcClient, String> {
     })?;
 
     let mut cmd = Command::new(&daemon_bin);
-    cmd.stdin(std::process::Stdio::null())
+    cmd.envs(crate::clipboard::resolved_display_env())
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
 
@@ -451,7 +510,7 @@ pub async fn smart_start_daemon() -> Result<IpcClient, String> {
         Ok(_) => {
             for _ in 0..25 {
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                if let Ok(client) = IpcClient::connect().await {
+                if let Some(client) = verify_daemon_ready().await {
                     info!("Successfully connected to daemon via standalone spawn.");
                     return Ok(client);
                 }

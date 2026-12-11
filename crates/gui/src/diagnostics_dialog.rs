@@ -5,7 +5,7 @@ use gtk4::prelude::*;
 use libadwaita::prelude::*;
 use std::rc::Rc;
 
-pub fn show_diagnostics_dialog(parent: Option<&gtk4::Window>) {
+pub fn show_diagnostics_dialog(parent: Option<&gtk4::Window>) -> libadwaita::Window {
     let window = libadwaita::Window::builder()
         .title("Service Diagnostics & Troubleshoot")
         .default_width(580)
@@ -79,6 +79,7 @@ pub fn show_diagnostics_dialog(parent: Option<&gtk4::Window>) {
     });
 
     window.present();
+    let window_ret = window.clone();
 
     // Load diagnostics asynchronously
     glib::MainContext::default().spawn_local(async move {
@@ -88,6 +89,8 @@ pub fn show_diagnostics_dialog(parent: Option<&gtk4::Window>) {
         populate_diagnostics_ui(&content_box, &diag, &window_ref);
         stack.set_visible_child_name("content");
     });
+
+    window_ret
 }
 
 fn populate_diagnostics_ui(

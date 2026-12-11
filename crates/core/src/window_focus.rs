@@ -1,22 +1,75 @@
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tracing::debug;
 
 struct WindowInfoCache {
     timestamp: Instant,
+    ttl: Duration,
     info: Option<(String, String)>,
 }
 
 pub struct WindowFocusDetector {
     cache: Mutex<Option<WindowInfoCache>>,
+    query_lock: Mutex<()>,
 }
 
 impl WindowFocusDetector {
     pub fn new() -> Self {
         Self {
             cache: Mutex::new(None),
+            query_lock: Mutex::new(()),
         }
+    }
+
+    fn run_command_with_timeout(
+        program: &str,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Option<std::process::Output> {
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+
+        let stdout_handle = child.stdout.take().map(|mut stdout| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = stdout.read_to_end(&mut buf);
+                buf
+            })
+        });
+
+        let start = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) => {
+                    if start.elapsed() >= timeout {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break None,
+            }
+        };
+
+        let status = status?;
+        let stdout = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+
+        Some(std::process::Output {
+            status,
+            stdout,
+            stderr: Vec::new(),
+        })
     }
 
     fn is_x11_env(
@@ -42,25 +95,50 @@ impl WindowFocusDetector {
         )
     }
 
-    /// Queries the currently active window title and class if accessible (cached for 500ms to avoid process storms).
+    /// Queries the currently active window title and class if accessible (cached and singleflight-coalesced to avoid process storms).
     pub fn get_active_window_info(&self) -> Option<(String, String)> {
         if let Ok(guard) = self.cache.lock() {
             if let Some(ref entry) = *guard {
-                if entry.timestamp.elapsed() < Duration::from_millis(500) {
+                if entry.timestamp.elapsed() < entry.ttl {
                     return entry.info.clone();
                 }
             }
         }
 
-        let res = if Self::detect_is_x11() {
+        // Singleflight serialize concurrent queries so cache misses coalesce into 1 subprocess call
+        let _query_guard = self.query_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        if let Ok(guard) = self.cache.lock() {
+            if let Some(ref entry) = *guard {
+                if entry.timestamp.elapsed() < entry.ttl {
+                    return entry.info.clone();
+                }
+            }
+        }
+
+        let is_x11 = Self::detect_is_x11();
+        let res = if is_x11 {
             self.get_x11_active_window()
         } else {
             self.get_wayland_active_window()
         };
 
+        let is_kde = !is_x11
+            && std::env::var("XDG_CURRENT_DESKTOP")
+                .or_else(|_| std::env::var("DESKTOP_SESSION"))
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .pipe_contains_kde();
+        let ttl = if is_kde {
+            Duration::from_millis(1500)
+        } else {
+            Duration::from_millis(500)
+        };
+
         if let Ok(mut guard) = self.cache.lock() {
             *guard = Some(WindowInfoCache {
                 timestamp: Instant::now(),
+                ttl,
                 info: res.clone(),
             });
         }
@@ -333,18 +411,24 @@ impl WindowFocusDetector {
         }
 
         // Fallback using xdotool if available
-        if let Ok(output) = Command::new("xdotool").args(["getactivewindow"]).output() {
+        if let Some(output) =
+            Self::run_command_with_timeout("xdotool", &["getactivewindow"], Duration::from_millis(250))
+        {
             if output.status.success() {
                 let win_id = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                let title = Command::new("xdotool")
-                    .args(["getwindowname", &win_id])
-                    .output()
+                if !win_id.is_empty() {
+                    let title = Self::run_command_with_timeout(
+                        "xdotool",
+                        &["getwindowname", &win_id],
+                        Duration::from_millis(250),
+                    )
                     .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
                     .unwrap_or_default();
-                let class = Command::new("xprop")
-                    .args(["-id", &win_id, "WM_CLASS"])
-                    .output()
-                    .ok()
+                    let class = Self::run_command_with_timeout(
+                        "xprop",
+                        &["-id", &win_id, "WM_CLASS"],
+                        Duration::from_millis(250),
+                    )
                     .filter(|o| o.status.success())
                     .map(|o| {
                         let out = String::from_utf8_lossy(&o.stdout);
@@ -355,7 +439,8 @@ impl WindowFocusDetector {
                         }
                     })
                     .unwrap_or_default();
-                return Some((title, class));
+                    return Some((title, class));
+                }
             }
         }
         None
@@ -369,10 +454,11 @@ impl WindowFocusDetector {
 
         // 1. Try hyprctl (Hyprland) - only if actually running on Hyprland
         if std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_ok() && which::which("hyprctl").is_ok() {
-            if let Ok(output) = Command::new("hyprctl")
-                .args(["activewindow", "-j"])
-                .output()
-            {
+            if let Some(output) = Self::run_command_with_timeout(
+                "hyprctl",
+                &["activewindow", "-j"],
+                Duration::from_millis(250),
+            ) {
                 if output.status.success() {
                     if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
                         let title = val["title"].as_str().unwrap_or_default().to_string();
@@ -387,7 +473,11 @@ impl WindowFocusDetector {
 
         // 2. Try swaymsg (Sway) - only if SWAYSOCK is set
         if std::env::var("SWAYSOCK").is_ok() && which::which("swaymsg").is_ok() {
-            if let Ok(output) = Command::new("swaymsg").args(["-t", "get_tree"]).output() {
+            if let Some(output) = Self::run_command_with_timeout(
+                "swaymsg",
+                &["-t", "get_tree"],
+                Duration::from_millis(250),
+            ) {
                 if output.status.success() {
                     if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
                         if let Some((title, app_id)) = find_focused_sway_node(&val) {
@@ -398,43 +488,60 @@ impl WindowFocusDetector {
             }
         }
 
-        // 3. Try KDE Plasma via kdotool or qdbus - only if running KDE Plasma
+        // 3. Try KDE Plasma via kdotool or legacy qdbus (Plasma 5 only; KWin.activeWindow removed in Plasma 6)
         if desktop.contains("kde") || desktop.contains("plasma") {
             if which::which("kdotool").is_ok() {
-                if let Ok(output) = Command::new("kdotool").arg("getactivewindow").output() {
+                if let Some(output) = Self::run_command_with_timeout(
+                    "kdotool",
+                    &["getactivewindow"],
+                    Duration::from_millis(250),
+                ) {
                     if output.status.success() {
                         let win_id = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                        let name = Command::new("kdotool")
-                            .args(["getwindowname", &win_id])
-                            .output()
+                        if !win_id.is_empty() {
+                            let name = Self::run_command_with_timeout(
+                                "kdotool",
+                                &["getwindowname", &win_id],
+                                Duration::from_millis(250),
+                            )
                             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
                             .unwrap_or_default();
-                        let class = Command::new("kdotool")
-                            .args(["getwindowclassname", &win_id])
-                            .output()
+                            let class = Self::run_command_with_timeout(
+                                "kdotool",
+                                &["getwindowclassname", &win_id],
+                                Duration::from_millis(250),
+                            )
                             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
                             .unwrap_or_default();
-                        if !name.is_empty() || !class.is_empty() {
-                            return Some((name, class));
+                            if !name.is_empty() || !class.is_empty() {
+                                return Some((name, class));
+                            }
                         }
                     }
                 }
             }
 
-            for qdbus_bin in ["qdbus6", "qdbus"] {
-                if which::which(qdbus_bin).is_err() {
-                    continue;
-                }
-                let Ok(output) = Command::new(qdbus_bin)
-                    .args(["org.kde.KWin", "/KWin", "org.kde.KWin.activeWindow"])
-                    .output()
-                else {
-                    continue;
-                };
-                if output.status.success() {
-                    let win_name = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                    if !win_name.is_empty() {
-                        return Some((win_name.clone(), win_name));
+            let kde_major = std::env::var("KDE_SESSION_VERSION")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(0);
+            if kde_major < 6 {
+                for qdbus_bin in ["qdbus6", "qdbus"] {
+                    if which::which(qdbus_bin).is_err() {
+                        continue;
+                    }
+                    let Some(output) = Self::run_command_with_timeout(
+                        qdbus_bin,
+                        &["org.kde.KWin", "/KWin", "org.kde.KWin.activeWindow"],
+                        Duration::from_millis(250),
+                    ) else {
+                        continue;
+                    };
+                    if output.status.success() {
+                        let win_name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                        if !win_name.is_empty() {
+                            return Some((win_name.clone(), win_name));
+                        }
                     }
                 }
             }
@@ -442,8 +549,9 @@ impl WindowFocusDetector {
 
         // 4. Try GNOME Shell Introspect via gdbus - only if running GNOME
         if desktop.contains("gnome") && which::which("gdbus").is_ok() {
-            if let Ok(output) = Command::new("gdbus")
-                .args([
+            if let Some(output) = Self::run_command_with_timeout(
+                "gdbus",
+                &[
                     "call",
                     "--session",
                     "--dest",
@@ -452,9 +560,9 @@ impl WindowFocusDetector {
                     "/org/gnome/Shell/Introspect",
                     "--method",
                     "org.gnome.Shell.Introspect.GetWindows",
-                ])
-                .output()
-            {
+                ],
+                Duration::from_millis(250),
+            ) {
                 if output.status.success() {
                     let out_str = String::from_utf8_lossy(&output.stdout);
                     if let Some(focus_idx) = out_str
@@ -478,12 +586,18 @@ impl WindowFocusDetector {
             }
         }
 
-        // 5. Fallback to Xwayland / xdotool only if DISPLAY is present
-        if std::env::var("DISPLAY").is_ok() {
-            self.get_x11_active_window()
-        } else {
-            None
-        }
+        // Never leak XWayland / X11 xdotool queries into a Wayland session.
+        None
+    }
+}
+
+trait KdeDesktopStrExt {
+    fn pipe_contains_kde(&self) -> bool;
+}
+
+impl KdeDesktopStrExt for str {
+    fn pipe_contains_kde(&self) -> bool {
+        self.contains("kde") || self.contains("plasma")
     }
 }
 

@@ -3,7 +3,8 @@ use clipboard_history_core::config::AppConfig;
 use clipboard_history_core::domain::{ClipboardEntry, Snippet};
 use clipboard_history_core::error::Result;
 use clipboard_history_core::ipc::{
-    read_message, write_message, DaemonStatus, IpcRequest, IpcResponse, PendingPairingInfo,
+    read_message, write_message, DaemonStatus, DetailedPeerInfo, IpcRequest, IpcResponse,
+    PendingPairingInfo,
 };
 use clipboard_history_core::security::CryptoEngine;
 use clipboard_history_core::storage::SqliteRepository;
@@ -72,28 +73,6 @@ impl DaemonServer {
 
     pub async fn run(self) -> Result<()> {
         if self.socket_path.exists() {
-            if let Ok(mut stream) = tokio::net::UnixStream::connect(&self.socket_path).await {
-                if let Some(token) = clipboard_history_core::ipc::IpcClient::get_auth_token() {
-                    let _ =
-                        write_message(&mut stream, &IpcRequest::Authenticate { auth_token: token })
-                            .await;
-                    let _ = read_message::<_, IpcResponse>(&mut stream).await;
-                }
-                if write_message(&mut stream, &IpcRequest::GetStatus)
-                    .await
-                    .is_ok()
-                {
-                    let timeout_res = tokio::time::timeout(
-                        std::time::Duration::from_millis(500),
-                        read_message::<_, IpcResponse>(&mut stream),
-                    )
-                    .await;
-                    if let Ok(Ok(IpcResponse::Status(_))) = timeout_res {
-                        info!("Active clipboard-history-daemon instance is already running. Exiting cleanly.");
-                        std::process::exit(0);
-                    }
-                }
-            }
             debug!("Removing stale socket at {}", self.socket_path.display());
             let _ = fs::remove_file(&self.socket_path);
         }
@@ -220,6 +199,7 @@ impl DaemonServer {
                 }
                 Err(e) => {
                     error!("Error accepting IPC connection: {}", e);
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 }
             }
         }
@@ -396,10 +376,11 @@ impl DaemonServer {
                                         blob_payload,
                                         thumbnail_payload,
                                     };
-                                    crate::sync_service::broadcast_sync_message(
+                                    crate::sync_service::broadcast_sync_message_tracked(
                                         &sync_cfg,
                                         &active_peers,
                                         msg,
+                                        Some((Arc::clone(&config), peer_tracker.clone())),
                                     );
                                 }
                             }
@@ -432,10 +413,11 @@ impl DaemonServer {
                                         blob_payload: None,
                                         thumbnail_payload: None,
                                     };
-                                    crate::sync_service::broadcast_sync_message(
+                                    crate::sync_service::broadcast_sync_message_tracked(
                                         &sync_cfg,
                                         &active_peers,
                                         msg,
+                                        Some((Arc::clone(&config), peer_tracker.clone())),
                                     );
                                 }
                             }
@@ -473,10 +455,11 @@ impl DaemonServer {
                                         origin_device: sync_cfg.device_name.clone(),
                                         include_pinned,
                                     };
-                                crate::sync_service::broadcast_sync_message(
+                                crate::sync_service::broadcast_sync_message_tracked(
                                     &sync_cfg,
                                     &active_peers,
                                     clear_msg,
+                                    Some((Arc::clone(&config), peer_tracker.clone())),
                                 );
                             }
 
@@ -514,9 +497,34 @@ impl DaemonServer {
                     let mut guard = config.write().await;
                     let preserved_trusted = guard.sync.trusted_peers.clone();
                     let preserved_pins = guard.sync.peer_pins.clone();
+                    let preserved_names = guard.sync.peer_names.clone();
+                    let preserved_trusted_addrs: Vec<String> = guard
+                        .sync
+                        .peer_addresses
+                        .iter()
+                        .filter(|addr| {
+                            let name = preserved_names
+                                .get(addr.as_str())
+                                .map(String::as_str)
+                                .unwrap_or("");
+                            guard.sync.is_peer_trusted(addr, name)
+                        })
+                        .cloned()
+                        .collect();
                     *guard = *new_cfg;
                     guard.sync.trusted_peers = preserved_trusted;
                     guard.sync.peer_pins = preserved_pins;
+                    guard.sync.peer_names = preserved_names;
+                    for addr in preserved_trusted_addrs {
+                        let clean = clipboard_history_core::sync::clean_ip_address(&addr);
+                        if !clean.is_empty()
+                            && !guard.sync.peer_addresses.iter().any(|existing| {
+                                clipboard_history_core::sync::clean_ip_address(existing) == clean
+                            })
+                        {
+                            guard.sync.peer_addresses.push(addr);
+                        }
+                    }
                     let save_res = guard.save(AppConfig::config_path());
                     if let Err(e) = save_res {
                         IpcResponse::Error(e.to_string())
@@ -528,6 +536,127 @@ impl DaemonServer {
                 IpcRequest::GetSyncPeers => {
                     let peers = peer_tracker.get_peer_descriptions().await;
                     IpcResponse::SyncPeers(peers)
+                }
+
+                IpcRequest::GetDetailedPeers => {
+                    use clipboard_history_core::sync::{clean_ip_address, format_peer_socket_addr};
+
+                    let sync_cfg = config.read().await.sync.clone();
+                    let sync_enabled = sync_cfg.enabled;
+                    let tracker_entries = peer_tracker.get_detailed_entries().await;
+
+                    let mut by_ip: HashMap<String, DetailedPeerInfo> = HashMap::new();
+                    let mut name_only_peers: Vec<DetailedPeerInfo> = Vec::new();
+
+                    for (dev_name, addr, last_seen_secs) in tracker_entries {
+                        let clean_ip = clean_ip_address(&addr);
+                        if clean_ip.is_empty() {
+                            continue;
+                        }
+                        let resolved_name = if !dev_name.trim().is_empty() {
+                            dev_name
+                        } else {
+                            sync_cfg
+                                .name_for_peer(&addr)
+                                .or_else(|| sync_cfg.name_for_peer(&clean_ip))
+                                .unwrap_or_else(|| clean_ip.clone())
+                        };
+                        let is_trusted = sync_cfg.is_peer_trusted(&addr, &resolved_name);
+                        by_ip.insert(
+                            clean_ip.clone(),
+                            DetailedPeerInfo {
+                                device_name: resolved_name,
+                                address: addr,
+                                clean_ip,
+                                is_trusted,
+                                is_online: true,
+                                last_seen_secs: Some(last_seen_secs),
+                                sync_enabled,
+                            },
+                        );
+                    }
+
+                    for peer_addr in &sync_cfg.peer_addresses {
+                        let clean_ip = clean_ip_address(peer_addr);
+                        if clean_ip.is_empty() || by_ip.contains_key(&clean_ip) {
+                            continue;
+                        }
+                        let resolved_name = sync_cfg
+                            .name_for_peer(peer_addr)
+                            .or_else(|| sync_cfg.name_for_peer(&clean_ip))
+                            .unwrap_or_else(|| clean_ip.clone());
+                        let is_trusted = sync_cfg.is_peer_trusted(peer_addr, &resolved_name);
+                        by_ip.insert(
+                            clean_ip.clone(),
+                            DetailedPeerInfo {
+                                device_name: resolved_name,
+                                address: peer_addr.clone(),
+                                clean_ip,
+                                is_trusted,
+                                is_online: false,
+                                last_seen_secs: None,
+                                sync_enabled,
+                            },
+                        );
+                    }
+
+                    for trusted in &sync_cfg.trusted_peers {
+                        if trusted.contains('.') || trusted.contains(':') {
+                            let clean_ip = clean_ip_address(trusted);
+                            if !clean_ip.is_empty()
+                                && clean_ip.parse::<std::net::IpAddr>().is_ok()
+                                && !by_ip.contains_key(&clean_ip)
+                            {
+                                let resolved_name = sync_cfg
+                                    .name_for_peer(trusted)
+                                    .or_else(|| sync_cfg.name_for_peer(&clean_ip))
+                                    .unwrap_or_else(|| clean_ip.clone());
+                                by_ip.insert(
+                                    clean_ip.clone(),
+                                    DetailedPeerInfo {
+                                        device_name: resolved_name,
+                                        address: format_peer_socket_addr(
+                                            &clean_ip,
+                                            sync_cfg.listen_port,
+                                        ),
+                                        clean_ip,
+                                        is_trusted: true,
+                                        is_online: false,
+                                        last_seen_secs: None,
+                                        sync_enabled,
+                                    },
+                                );
+                            }
+                        } else {
+                            let already_present = by_ip
+                                .values()
+                                .any(|p| p.device_name == *trusted || p.clean_ip == *trusted);
+                            if !already_present
+                                && !name_only_peers.iter().any(|p| p.device_name == *trusted)
+                            {
+                                name_only_peers.push(DetailedPeerInfo {
+                                    device_name: trusted.clone(),
+                                    address: trusted.clone(),
+                                    clean_ip: String::new(),
+                                    is_trusted: true,
+                                    is_online: false,
+                                    last_seen_secs: None,
+                                    sync_enabled,
+                                });
+                            }
+                        }
+                    }
+
+                    let mut detailed: Vec<DetailedPeerInfo> =
+                        by_ip.into_values().chain(name_only_peers).collect();
+                    detailed.sort_by(|a, b| {
+                        (!a.is_trusted, !a.is_online, a.device_name.to_lowercase()).cmp(&(
+                            !b.is_trusted,
+                            !b.is_online,
+                            b.device_name.to_lowercase(),
+                        ))
+                    });
+                    IpcResponse::DetailedPeers(detailed)
                 }
 
                 IpcRequest::TriggerSyncScan => {
@@ -546,6 +675,8 @@ impl DaemonServer {
                     let blob_clone = blob_store.clone();
                     let crypto_clone = crypto.clone();
                     let echo_tracker_clone = echo_tracker.clone();
+                    let cfg_arc_scan = config.clone();
+                    let tracker_scan = peer_tracker.clone();
 
                     tokio::spawn(async move {
                         let mut targets: Vec<(String, String)> = Vec::new();
@@ -571,26 +702,33 @@ impl DaemonServer {
                             }
                         }
                         for peer in &sync_cfg.peer_addresses {
-                            push_target(peer, "");
+                            let known_name = sync_cfg.name_for_peer(peer).unwrap_or_default();
+                            if sync_cfg.is_peer_trusted(peer, &known_name) {
+                                push_target(peer, &known_name);
+                            }
                         }
                         for peer in &sync_cfg.trusted_peers {
                             if peer.contains('.') || peer.contains(':') {
-                                push_target(peer, "");
+                                let known_name = sync_cfg.name_for_peer(peer).unwrap_or_default();
+                                push_target(peer, &known_name);
                             }
                         }
 
                         for (peer, dev_name) in targets {
                             let pin = sync_cfg.pin_for_peer(&peer, &dev_name);
-                            let _ = crate::sync_service::perform_mutual_history_sync(
+                            let _ = crate::sync_service::perform_mutual_history_sync_tracked(
                                 &peer,
                                 &pin,
                                 &sync_cfg.device_name,
-                                repo_clone.clone(),
-                                blob_clone.clone(),
-                                crypto_clone.clone(),
-                                enc_enabled,
-                                max_entries,
-                                echo_tracker_clone.clone(),
+                                crate::sync_service::MutualSyncContext {
+                                    repo: repo_clone.clone(),
+                                    blob_store: blob_clone.clone(),
+                                    crypto: crypto_clone.clone(),
+                                    encryption_enabled: enc_enabled,
+                                    max_entries,
+                                    echo_tracker: echo_tracker_clone.clone(),
+                                    cleanup: Some((Arc::clone(&cfg_arc_scan), tracker_scan.clone())),
+                                },
                             )
                             .await;
                         }
@@ -628,46 +766,43 @@ impl DaemonServer {
                     let (matching_addrs, matching_names) =
                         peer_tracker.find_aliases(&peer_identifier).await;
 
-                    let mut cfg = config.write().await;
-                    cfg.sync.trusted_peers.retain(|p| {
-                        let clean_p = clipboard_history_core::sync::clean_ip_address(p);
-                        p != &peer_identifier
-                            && (clean_id.is_empty() || clean_p != clean_id)
-                            && !matching_names.contains(p)
-                            && !matching_addrs.contains(p)
-                    });
-                    cfg.sync.peer_addresses.retain(|p| {
-                        let clean_p = clipboard_history_core::sync::clean_ip_address(p);
-                        p != &peer_identifier
-                            && (clean_id.is_empty() || clean_p != clean_id)
-                            && !matching_names.contains(p)
-                            && !matching_addrs.contains(p)
-                    });
-                    cfg.sync.peer_pins.remove(&peer_identifier);
-                    if !clean_id.is_empty() {
-                        cfg.sync.peer_pins.remove(&clean_id);
-                    }
-                    for a in &matching_addrs {
-                        cfg.sync.peer_pins.remove(a);
-                        let clean_a = clipboard_history_core::sync::clean_ip_address(a);
-                        if !clean_a.is_empty() {
-                            cfg.sync.peer_pins.remove(&clean_a);
-                        }
-                    }
-                    for n in &matching_names {
-                        cfg.sync.peer_pins.remove(n);
-                    }
-                    let _ = cfg.save(AppConfig::config_path());
-                    let my_dev = cfg.sync.device_name.clone();
-                    let listen_port = cfg.sync.listen_port;
-                    drop(cfg);
+                    let mut identifiers = Vec::with_capacity(1 + matching_addrs.len() + matching_names.len());
+                    identifiers.push(peer_identifier.clone());
+                    identifiers.extend(matching_addrs.iter().cloned());
+                    identifiers.extend(matching_names.iter().cloned());
+
+                    let (removed_keys, known_pin, my_dev, listen_port) = {
+                        let mut cfg = config.write().await;
+                        let name_hint = matching_names
+                            .first()
+                            .cloned()
+                            .or_else(|| cfg.sync.name_for_peer(&peer_identifier))
+                            .unwrap_or_default();
+                        let pin = cfg.sync.pin_for_peer(&peer_identifier, &name_hint);
+                        let removed = cfg.sync.purge_peer(&identifiers);
+                        let _ = cfg.save(AppConfig::config_path());
+                        (
+                            removed,
+                            pin,
+                            cfg.sync.device_name.clone(),
+                            cfg.sync.listen_port,
+                        )
+                    };
 
                     peer_tracker.remove_peer(&peer_identifier).await;
+                    if !clean_id.is_empty() {
+                        peer_tracker.remove_by_clean_ip(&clean_id).await;
+                    }
                     for a in &matching_addrs {
                         peer_tracker.remove_peer(a).await;
+                        peer_tracker.remove_by_clean_ip(a).await;
                     }
                     for n in &matching_names {
                         peer_tracker.remove_peer(n).await;
+                    }
+                    for k in &removed_keys {
+                        peer_tracker.remove_peer(k).await;
+                        peer_tracker.remove_by_clean_ip(k).await;
                     }
 
                     let mut candidate_addrs = Vec::new();
@@ -689,50 +824,123 @@ impl DaemonServer {
                     for a in &matching_addrs {
                         add_candidate(a);
                     }
+                    for k in &removed_keys {
+                        add_candidate(k);
+                    }
                     for n in &matching_names {
                         add_candidate(n);
                     }
 
                     tokio::spawn(async move {
-                        use clipboard_history_core::sync::{
-                            read_sync_message, send_sync_message, SyncMessage,
-                        };
-                        use std::time::Duration;
-                        use tokio::io::AsyncWriteExt;
-
-                        for target_addr in candidate_addrs {
-                            if let Ok(Ok(mut stream)) = tokio::time::timeout(
-                                Duration::from_secs(3),
-                                tokio::net::TcpStream::connect(&target_addr),
-                            )
-                            .await
-                            {
-                                let (mut reader, mut writer) = stream.split();
-                                let unpair_req = SyncMessage::UnpairRequest {
-                                    origin_device: my_dev.clone(),
-                                };
-                                let send_ok = tokio::time::timeout(
-                                    Duration::from_secs(5),
-                                    send_sync_message(&mut writer, "CH_PAIRING_V1", &unpair_req),
-                                )
-                                .await
-                                .is_ok_and(|r| r.is_ok());
-
-                                if send_ok {
-                                    let _ = tokio::time::timeout(
-                                        Duration::from_secs(3),
-                                        read_sync_message(&mut reader, "CH_PAIRING_V1"),
-                                    )
-                                    .await;
-                                    let _ = writer.shutdown().await;
-                                    break;
-                                }
-                                let _ = writer.shutdown().await;
-                            }
-                        }
+                        let _ = notify_peer_unpair(
+                            &candidate_addrs,
+                            &my_dev,
+                            &known_pin,
+                            std::time::Duration::from_secs(3),
+                        )
+                        .await;
                     });
 
                     IpcResponse::Success
+                }
+
+                IpcRequest::UnpairAllPeers => {
+                    use clipboard_history_core::sync::{
+                        build_candidate_sync_addrs, clean_ip_address,
+                    };
+
+                    let tracker_peers = peer_tracker.get_all_peers().await;
+                    let (targets, my_dev) = {
+                        let mut cfg = config.write().await;
+                        let my_dev = cfg.sync.device_name.clone();
+                        let listen_port = cfg.sync.listen_port;
+                        let mut by_key: HashMap<String, (Vec<String>, String)> = HashMap::new();
+
+                        let mut push_target = |raw_addr: &str, name_hint: &str| {
+                            let clean = clean_ip_address(raw_addr);
+                            if clean.is_empty() {
+                                return;
+                            }
+                            let key = if clean.parse::<std::net::IpAddr>().is_ok()
+                                || raw_addr.contains('.')
+                                || raw_addr.contains(':')
+                            {
+                                clean.clone()
+                            } else if !name_hint.is_empty() {
+                                name_hint.to_string()
+                            } else {
+                                return;
+                            };
+                            let pin = cfg.sync.pin_for_peer(raw_addr, name_hint);
+                            let entry = by_key.entry(key).or_insert_with(|| (Vec::new(), pin.clone()));
+                            if clipboard_history_core::sync::is_public_pairing_pin(&entry.1)
+                                && !clipboard_history_core::sync::is_public_pairing_pin(&pin)
+                            {
+                                entry.1 = pin;
+                            }
+                            for candidate in build_candidate_sync_addrs(raw_addr, listen_port) {
+                                if entry.0.len() < 2 && !entry.0.contains(&candidate) {
+                                    entry.0.push(candidate);
+                                }
+                            }
+                        };
+
+                        for (addr, dev_name) in &tracker_peers {
+                            if cfg.sync.is_peer_trusted(addr, dev_name) {
+                                push_target(addr, dev_name);
+                            }
+                        }
+                        let addr_list = cfg.sync.peer_addresses.clone();
+                        for addr in &addr_list {
+                            let name_hint = cfg.sync.name_for_peer(addr).unwrap_or_default();
+                            if cfg.sync.is_peer_trusted(addr, &name_hint) {
+                                push_target(addr, &name_hint);
+                            }
+                        }
+                        let trusted_list = cfg.sync.trusted_peers.clone();
+                        for trusted in &trusted_list {
+                            if trusted.contains('.') || trusted.contains(':') {
+                                let name_hint = cfg.sync.name_for_peer(trusted).unwrap_or_default();
+                                push_target(trusted, &name_hint);
+                            }
+                        }
+
+                        cfg.sync.trusted_peers.clear();
+                        cfg.sync.peer_pins.clear();
+                        cfg.sync.peer_names.clear();
+                        cfg.sync.peer_addresses.clear();
+                        cfg.sync.enabled = false;
+                        let _ = cfg.save(AppConfig::config_path());
+
+                        let list: Vec<(Vec<String>, String)> = by_key.into_values().collect();
+                        (list, my_dev)
+                    };
+
+                    peer_tracker.clear_all().await;
+
+                    let total = targets.len();
+                    let mut join_set = tokio::task::JoinSet::new();
+                    for (candidates, pin) in targets {
+                        let dev = my_dev.clone();
+                        join_set.spawn(async move {
+                            notify_peer_unpair(
+                                &candidates,
+                                &dev,
+                                &pin,
+                                std::time::Duration::from_millis(1500),
+                            )
+                            .await
+                        });
+                    }
+
+                    let mut notified = 0usize;
+                    while let Some(res) = join_set.join_next().await {
+                        if matches!(res, Ok(true)) {
+                            notified += 1;
+                        }
+                    }
+
+                    IpcResponse::UnpairAllResult { total, notified }
                 }
 
                 IpcRequest::SendPairingRequest { peer_address } => {
@@ -765,11 +973,17 @@ impl DaemonServer {
                     }
 
                     if let Some((mut stream, connected_addr)) = connected {
+                        let socket_clean_ip = stream
+                            .peer_addr()
+                            .ok()
+                            .map(|sa| clean_ip_address(&sa.ip().to_string()))
+                            .filter(|s| !s.is_empty());
                         let (mut reader, mut writer) = stream.split();
                         let pair_req = SyncMessage::PairingRequest {
                             origin_device: my_dev.clone(),
                             pairing_pin: my_pin.clone(),
                             request_id: request_id.clone(),
+                            listen_port: Some(current.listen_port),
                         };
 
                         let send_res = tokio::time::timeout(
@@ -797,10 +1011,10 @@ impl DaemonServer {
                                 }
                             }
                             Ok(Ok(())) => {
-                                // Wait up to 45 seconds for peer's user to accept/reject
+                                // Wait up to 50 seconds for peer's user to accept/reject
                                 let response_fut = read_sync_message(&mut reader, "CH_PAIRING_V1");
                                 let resp_result =
-                                    tokio::time::timeout(Duration::from_secs(45), response_fut)
+                                    tokio::time::timeout(Duration::from_secs(50), response_fut)
                                         .await;
                                 let _ = writer.shutdown().await;
 
@@ -808,13 +1022,17 @@ impl DaemonServer {
                                     Ok(Ok(SyncMessage::PairingResponse {
                                         accepted: true,
                                         device_name,
+                                        pairing_pin: resp_pairing_pin,
+                                        listen_port: resp_listen_port,
                                         ..
                                     })) => {
                                         let (raw_host, port_opt) =
                                             split_host_and_port(&connected_addr);
-                                        let clean_ip = clean_ip_address(&raw_host);
-                                        let connected_port =
-                                            port_opt.unwrap_or(current.listen_port);
+                                        let clean_ip = socket_clean_ip
+                                            .unwrap_or_else(|| clean_ip_address(&raw_host));
+                                        let connected_port = resp_listen_port
+                                            .or(port_opt)
+                                            .unwrap_or(current.listen_port);
                                         let normalized_peer_addr = format_peer_socket_addr(
                                             &clean_ip,
                                             connected_port,
@@ -838,6 +1056,24 @@ impl DaemonServer {
                                             cfg.sync
                                                 .peer_addresses
                                                 .push(normalized_peer_addr.clone());
+                                        }
+                                        cfg.sync.set_peer_name(&clean_ip, &device_name);
+                                        if let Some(ref remote_pin) = resp_pairing_pin {
+                                            let trimmed_pin = remote_pin.trim();
+                                            if !trimmed_pin.is_empty() {
+                                                if !clean_ip.is_empty() {
+                                                    cfg.sync.peer_pins.insert(
+                                                        clean_ip.clone(),
+                                                        trimmed_pin.to_string(),
+                                                    );
+                                                }
+                                                if !device_name.is_empty() {
+                                                    cfg.sync.peer_pins.insert(
+                                                        device_name.clone(),
+                                                        trimmed_pin.to_string(),
+                                                    );
+                                                }
+                                            }
                                         }
                                         cfg.sync.enabled = true;
                                         let sync_pin = cfg
@@ -864,18 +1100,23 @@ impl DaemonServer {
                                             (c.security.encryption_enabled, c.general.max_entries)
                                         };
                                         let echo_tracker_sync = echo_tracker.clone();
+                                        let cfg_arc_sync = Arc::clone(&config);
+                                        let tracker_sync = peer_tracker.clone();
 
                                         tokio::spawn(async move {
-                                            crate::sync_service::perform_mutual_history_sync(
+                                            crate::sync_service::perform_mutual_history_sync_tracked(
                                                 &peer_sync,
                                                 &sync_pin,
                                                 &my_dev_sync,
-                                                repo_sync,
-                                                blob_sync,
-                                                crypto_sync,
-                                                enc_enabled,
-                                                max_entries,
-                                                echo_tracker_sync,
+                                                crate::sync_service::MutualSyncContext {
+                                                    repo: repo_sync,
+                                                    blob_store: blob_sync,
+                                                    crypto: crypto_sync,
+                                                    encryption_enabled: enc_enabled,
+                                                    max_entries,
+                                                    echo_tracker: echo_tracker_sync,
+                                                    cleanup: Some((cfg_arc_sync, tracker_sync)),
+                                                },
                                             )
                                             .await;
                                         });
@@ -1012,10 +1253,11 @@ impl DaemonServer {
                                     thumbnail_payload: None,
                                     is_history_batch: false,
                                 };
-                                crate::sync_service::broadcast_sync_message(
+                                crate::sync_service::broadcast_sync_message_tracked(
                                     &sync_cfg,
                                     &active_peers,
                                     msg,
+                                    Some((Arc::clone(&config), peer_tracker.clone())),
                                 );
                             }
                             IpcResponse::Success
@@ -1193,10 +1435,11 @@ impl DaemonServer {
                                         blob_payload,
                                         thumbnail_payload,
                                     };
-                                    crate::sync_service::broadcast_sync_message(
+                                    crate::sync_service::broadcast_sync_message_tracked(
                                         &sync_cfg,
                                         &active_peers,
                                         msg,
+                                        Some((Arc::clone(&config), peer_tracker.clone())),
                                     );
                                 }
                             }
@@ -1299,19 +1542,30 @@ impl DaemonServer {
                 }
 
                 IpcRequest::ToggleWindow => {
-                    info!("Received ToggleWindow request. Spawning GUI with --toggle...");
-                    let bin = crate::tray::get_executable_path("clipboard-history-gui");
-                    match std::process::Command::new(bin).arg("--toggle").spawn() {
-                        Ok(_) => IpcResponse::Success,
-                        Err(e) => IpcResponse::Error(format!("Failed to spawn GUI: {}", e)),
+                    static LAST_TOGGLE_MS: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+                    let prev_ms = LAST_TOGGLE_MS.load(Ordering::Relaxed);
+                    if now_ms.saturating_sub(prev_ms) < 350 {
+                        debug!("IPC ToggleWindow debounced");
+                        IpcResponse::Success
+                    } else {
+                        LAST_TOGGLE_MS.store(now_ms, Ordering::Relaxed);
+                        info!("Received ToggleWindow request. Spawning GUI with --toggle...");
+                        match spawn_detached_gui(&["--toggle"]) {
+                            Ok(()) => IpcResponse::Success,
+                            Err(e) => IpcResponse::Error(format!("Failed to spawn GUI: {}", e)),
+                        }
                     }
                 }
 
                 IpcRequest::ShowWindow => {
                     info!("Received ShowWindow request. Spawning GUI...");
-                    let bin = crate::tray::get_executable_path("clipboard-history-gui");
-                    match std::process::Command::new(bin).spawn() {
-                        Ok(_) => IpcResponse::Success,
+                    match spawn_detached_gui(&[]) {
+                        Ok(()) => IpcResponse::Success,
                         Err(e) => IpcResponse::Error(format!("Failed to spawn GUI: {}", e)),
                     }
                 }
@@ -1325,6 +1579,80 @@ impl DaemonServer {
 
         Ok(())
     }
+}
+
+fn spawn_detached_gui(args: &[&str]) -> std::io::Result<()> {
+    let bin = crate::tray::get_executable_path("clipboard-history-gui");
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(args)
+        .envs(clipboard_history_core::clipboard::resolved_display_env())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = cmd.spawn()?;
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
+    Ok(())
+}
+
+async fn notify_peer_unpair(
+    candidate_addrs: &[String],
+    my_dev: &str,
+    known_pin: &str,
+    timeout: std::time::Duration,
+) -> bool {
+    use clipboard_history_core::sync::{
+        is_public_pairing_pin, read_sync_message, send_sync_message, SyncMessage,
+    };
+    use tokio::io::AsyncWriteExt;
+
+    let mut pins: Vec<String> = Vec::new();
+    if !known_pin.trim().is_empty() && !is_public_pairing_pin(known_pin) {
+        pins.push(known_pin.to_string());
+    }
+    pins.push("CH_PAIRING_V1".to_string());
+
+    for target_addr in candidate_addrs {
+        for pin in &pins {
+            if let Ok(Ok(mut stream)) =
+                tokio::time::timeout(timeout, tokio::net::TcpStream::connect(target_addr)).await
+            {
+                let (mut reader, mut writer) = stream.split();
+                let unpair_req = SyncMessage::UnpairRequest {
+                    origin_device: my_dev.to_string(),
+                };
+                let send_ok = tokio::time::timeout(
+                    timeout,
+                    send_sync_message(&mut writer, pin, &unpair_req),
+                )
+                .await
+                .is_ok_and(|r| r.is_ok());
+
+                if send_ok {
+                    let read_ok = tokio::time::timeout(
+                        timeout,
+                        read_sync_message(&mut reader, pin),
+                    )
+                    .await
+                    .is_ok_and(|r| r.is_ok());
+                    let _ = writer.shutdown().await;
+                    if read_ok {
+                        return true;
+                    }
+                } else {
+                    let _ = writer.shutdown().await;
+                }
+            } else {
+                // Connection to target_addr failed/timed out; trying alternate PIN won't connect.
+                break;
+            }
+        }
+    }
+    false
 }
 
 fn decrypt_entry(entry: &mut ClipboardEntry, repo: &SqliteRepository, crypto: &CryptoEngine) {

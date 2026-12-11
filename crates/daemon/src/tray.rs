@@ -12,26 +12,46 @@ use tracing::{debug, info};
 use zbus::interface;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
-/// Robust executable path finder
+/// Robust executable path finder (prefers ~/.local/bin user updates via core service)
 pub fn get_executable_path(name: &str) -> PathBuf {
-    if let Ok(current) = std::env::current_exe() {
-        if let Some(parent) = current.parent() {
-            let candidate = parent.join(name);
-            if candidate.exists() {
-                return candidate;
+    match name {
+        "clipboard-history-gui" => {
+            if let Some(p) = clipboard_history_core::service::find_gui_binary() {
+                return p;
             }
         }
-    }
-    if let Some(dirs) = directories::BaseDirs::new() {
-        let candidate = dirs.home_dir().join(".local/bin").join(name);
-        if candidate.exists() {
-            return candidate;
+        "clipboard-history" => {
+            if let Some(p) = clipboard_history_core::service::find_cli_binary() {
+                return p;
+            }
         }
+        "clipboard-history-daemon" => {
+            if let Some(p) = clipboard_history_core::service::find_daemon_binary() {
+                return p;
+            }
+        }
+        _ => {}
     }
     if let Ok(path) = which::which(name) {
         return path;
     }
     PathBuf::from(name)
+}
+
+fn spawn_and_reap(bin: PathBuf, args: &[&str]) {
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(args)
+        .envs(clipboard_history_core::clipboard::resolved_display_env())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    cmd.process_group(0);
+    if let Ok(mut child) = cmd.spawn() {
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+    }
 }
 
 fn load_tray_icon_pixmap() -> Vec<(i32, i32, Vec<u8>)> {
@@ -55,7 +75,7 @@ fn load_tray_icon_pixmap() -> Vec<(i32, i32, Vec<u8>)> {
 }
 
 fn ov<T: Into<Value<'static>>>(val: T) -> OwnedValue {
-    OwnedValue::try_from(val.into()).expect("Failed to convert Value to OwnedValue")
+    OwnedValue::try_from(val.into()).unwrap_or_else(|_| OwnedValue::from(0i32))
 }
 
 pub struct StatusNotifierItem {
@@ -190,7 +210,7 @@ impl StatusNotifierItem {
 
         info!("Tray icon activated: triggering popup window");
         let bin = get_executable_path("clipboard-history");
-        let _ = tokio::process::Command::new(bin).arg("toggle").spawn();
+        spawn_and_reap(bin, &["toggle"]);
     }
 
     /// Secondary click (middle-click) toggles Pause / Resume tracking
@@ -382,7 +402,7 @@ impl DbusMenuServer {
         children: Vec<OwnedValue>,
     ) -> OwnedValue {
         let tuple = (id, props, children);
-        OwnedValue::try_from(Value::from(tuple)).unwrap()
+        OwnedValue::try_from(Value::from(tuple)).unwrap_or_else(|_| ov(""))
     }
 }
 
@@ -440,10 +460,12 @@ impl DbusMenuServer {
                 if fields.len() >= 2 {
                     if let Ok(item_id) = i32::try_from(&fields[0]) {
                         if ids.is_empty() || ids.contains(&item_id) {
-                            if let Ok(props) = HashMap::<String, OwnedValue>::try_from(
-                                fields[1].try_clone().unwrap(),
-                            ) {
-                                results.push((item_id, props));
+                            if let Ok(cloned_props) = fields[1].try_clone() {
+                                if let Ok(props) =
+                                    HashMap::<String, OwnedValue>::try_from(cloned_props)
+                                {
+                                    results.push((item_id, props));
+                                }
                             }
                         }
                     }
@@ -459,7 +481,9 @@ impl DbusMenuServer {
             .await?;
         if let Some((_, map)) = props.into_iter().next() {
             if let Some(val) = map.get(&name) {
-                return Ok(val.try_clone().unwrap());
+                if let Ok(cloned) = val.try_clone() {
+                    return Ok(cloned);
+                }
             }
         }
         Ok(ov(""))
@@ -482,7 +506,7 @@ impl DbusMenuServer {
             1 => {
                 // Show GUI
                 let bin = get_executable_path("clipboard-history");
-                let _ = tokio::process::Command::new(bin).arg("toggle").spawn();
+                spawn_and_reap(bin, &["toggle"]);
             }
             51 => {
                 // Toggle Pause
@@ -498,11 +522,17 @@ impl DbusMenuServer {
             53 => {
                 // Preferences
                 let bin = get_executable_path("clipboard-history-gui");
-                let _ = tokio::process::Command::new(bin).arg("--settings").spawn();
+                spawn_and_reap(bin, &["--settings"]);
             }
             55 => {
                 // Quit Daemon
-                info!("Quit selected from tray menu. Exiting daemon.");
+                info!("Quit selected from tray menu. Cleaning up and exiting daemon.");
+                let socket_path = AppConfig::socket_path();
+                let token_path = AppConfig::auth_token_path();
+                let lock_path = socket_path.with_extension("lock");
+                let _ = std::fs::remove_file(&socket_path);
+                let _ = std::fs::remove_file(&token_path);
+                let _ = std::fs::remove_file(&lock_path);
                 std::process::exit(0);
             }
             item_id if (100..200).contains(&item_id) => {
@@ -576,33 +606,46 @@ pub async fn start_tray_service(
 
     info!("D-Bus StatusNotifierItem served at {}", service_name);
 
-    // Register with StatusNotifierWatcher
+    // Register with StatusNotifierWatcher (retry if panel starts slightly after daemon)
     let service_str = service_name.clone();
-    let watcher_proxy = zbus::Proxy::new(
-        &connection,
-        "org.kde.StatusNotifierWatcher",
-        "/StatusNotifierWatcher",
-        "org.kde.StatusNotifierWatcher",
-    )
-    .await;
+    for attempt in 1..=6 {
+        let watcher_proxy = zbus::Proxy::new(
+            &connection,
+            "org.kde.StatusNotifierWatcher",
+            "/StatusNotifierWatcher",
+            "org.kde.StatusNotifierWatcher",
+        )
+        .await;
 
-    if let Ok(watcher) = watcher_proxy {
-        if let Err(e) = watcher
-            .call_method("RegisterStatusNotifierItem", &(service_str.as_str()))
-            .await
-        {
-            debug!(
-                "Could not register with StatusNotifierWatcher (desktop may not have an active tray watcher): {}",
-                e
-            );
+        if let Ok(watcher) = watcher_proxy {
+            match watcher
+                .call_method("RegisterStatusNotifierItem", &(service_str.as_str()))
+                .await
+            {
+                Ok(_) => {
+                    info!(
+                        "Registered StatusNotifierItem with org.kde.StatusNotifierWatcher: {}",
+                        service_str
+                    );
+                    break;
+                }
+                Err(e) => {
+                    debug!(
+                        "Attempt {}/6: Could not register with StatusNotifierWatcher ({})",
+                        attempt, e
+                    );
+                }
+            }
         } else {
-            info!(
-                "Registered StatusNotifierItem with org.kde.StatusNotifierWatcher: {}",
-                service_str
+            debug!(
+                "Attempt {}/6: StatusNotifierWatcher not present on session bus",
+                attempt
             );
         }
-    } else {
-        debug!("StatusNotifierWatcher not present on session bus");
+
+        if attempt < 6 {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
     }
 
     // Keep connection alive in background

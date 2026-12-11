@@ -63,6 +63,7 @@ pub enum IpcRequest {
         text: String,
     },
     GetSyncPeers,
+    GetDetailedPeers,
     TriggerSyncScan,
     CheckFirewall,
     SendPairingRequest {
@@ -75,6 +76,7 @@ pub enum IpcRequest {
     UnpairPeer {
         peer_identifier: String,
     },
+    UnpairAllPeers,
     GetPendingPairingRequests,
     GetTrustedPeers,
     // Snippets requests
@@ -135,6 +137,17 @@ pub struct PendingPairingInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetailedPeerInfo {
+    pub device_name: String,
+    pub address: String,
+    pub clean_ip: String,
+    pub is_trusted: bool,
+    pub is_online: bool,
+    pub last_seen_secs: Option<u64>,
+    pub sync_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub total_entries: usize,
     pub is_paused: bool,
@@ -161,7 +174,12 @@ pub enum IpcResponse {
         count: usize,
     },
     SyncPeers(Vec<String>),
+    DetailedPeers(Vec<DetailedPeerInfo>),
     TrustedPeers(Vec<String>),
+    UnpairAllResult {
+        total: usize,
+        notified: usize,
+    },
     PendingPairings(Vec<PendingPairingInfo>),
     PairingResult {
         success: bool,

@@ -24,6 +24,22 @@ echo -e "${BOLD}========================================================${NC}"
 echo -e "${BOLD} Linux Universal Clipboard History Uninstaller (Super+C)${NC}"
 echo -e "${BOLD}========================================================${NC}"
 
+# 0. Notify paired LAN peers and clear pairings before stopping daemon
+CLI_BIN=""
+for candidate in "${BIN_DIR}/clipboard-history" "/usr/local/bin/clipboard-history" "/usr/bin/clipboard-history"; do
+    if [ -x "${candidate}" ]; then
+        CLI_BIN="${candidate}"
+        break
+    fi
+done
+if [ -z "${CLI_BIN}" ] && command -v clipboard-history >/dev/null 2>&1; then
+    CLI_BIN="$(command -v clipboard-history)"
+fi
+if [ -n "${CLI_BIN}" ]; then
+    info "Notifying paired LAN devices to remove this device..."
+    "${CLI_BIN}" sync unpair-all 2>/dev/null || true
+fi
+
 # 1. Stop and Disable Systemd User Service & Remove Autostart
 if command -v systemctl >/dev/null 2>&1; then
     info "Stopping systemd user service..."
@@ -36,9 +52,11 @@ fi
 # Remove XDG autostart entry
 rm -f "${AUTOSTART_DIR}/clipboard-history-autostart.desktop"
 
-# Ensure all processes are killed
-pkill -f "clipboard-history" 2>/dev/null || true
-rm -f "/run/user/${UID}/clipboard-history.sock" 2>/dev/null || true
+# Ensure all processes are stopped cleanly without killing the uninstaller itself
+pkill -x "clipboard-history-daemon" 2>/dev/null || true
+pkill -x "clipboard-history-gui" 2>/dev/null || true
+rm -f "/run/user/${UID}/clipboard-history.sock" "/run/user/${UID}/clipboard-history.token" "/run/user/${UID}/clipboard-history.lock" 2>/dev/null || true
+rm -f "${HOME}/.config/environment.d/clipboard-history.conf"
 
 # 2. Remove Binaries
 info "Removing installed binaries..."
@@ -46,10 +64,11 @@ rm -f "${BIN_DIR}/clipboard-history"*
 
 # 3. Remove Desktop Entry, Metainfo & Icons
 info "Removing desktop entry, AppStream metadata, and application icons..."
-rm -f "${DESKTOP_DIR}/clipboard-history.desktop"
+rm -f "${DESKTOP_DIR}/clipboard-history.desktop" "${DESKTOP_DIR}/com.antigravity.ClipboardHistory.desktop"
 rm -f "${METAINFO_DIR}/clipboard-history.metainfo.xml"
-rm -f "${ICON_DIR}/clipboard-history.svg"
+rm -f "${ICON_DIR}/clipboard-history.svg" "${ICON_DIR}/com.antigravity.ClipboardHistory.svg"
 rm -f "${HOME}/.local/share/icons/hicolor/"*/apps/clipboard-history.png
+rm -f "${HOME}/.local/share/icons/hicolor/"*/apps/com.antigravity.ClipboardHistory.png
 if command -v gtk-update-icon-cache >/dev/null 2>&1; then
     gtk-update-icon-cache -f -t "${HOME}/.local/share/icons/hicolor" 2>/dev/null || true
 fi
@@ -60,7 +79,7 @@ if [[ ! -x "${GSETTINGS_BIN}" ]]; then
     GSETTINGS_BIN="$(command -v gsettings 2>/dev/null || true)"
 fi
 
-if [[ -n "${GSETTINGS_BIN}" ]] && ( [[ "${XDG_CURRENT_DESKTOP:-}" =~ [Gg][Nn][Oo][Mm][Ee] ]] || [[ "${DESKTOP_SESSION:-}" =~ [Gg][Nn][Oo][Mm][Ee] ]] || [[ "${GDMSESSION:-}" =~ [Gg][Nn][Oo][Mm][Ee] ]] || command -v gnome-shell >/dev/null 2>&1 ); then
+if [[ -n "${GSETTINGS_BIN}" ]] && ( [[ "${XDG_CURRENT_DESKTOP:-}" =~ [Gg][Nn][Oo][Mm][Ee] ]] || [[ "${DESKTOP_SESSION:-}" =~ [Gg][Nn][Oo][Mm][Ee] ]] || [[ "${GDMSESSION:-}" =~ [Gg][Nn][Oo][Mm][Ee] ]] ); then
     info "Removing Clipboard History shortcuts from GNOME Settings..."
     SCHEMA="org.gnome.settings-daemon.plugins.media-keys"
 

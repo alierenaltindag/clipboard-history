@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use tracing::{debug, info};
+use tracing::debug;
 use zeroize::Zeroize;
 
 static MEMORY_LOCKED: AtomicBool = AtomicBool::new(false);
@@ -26,33 +26,21 @@ pub fn apply_process_memory_shield() {
     }
 }
 
-/// Locks current and future process memory pages into RAM using `mlockall`
-/// to prevent paging sensitive clipboard data, encryption keys, and tokens
-/// to unencrypted swap or zram partitions.
+/// Avoids `mlockall(MCL_CURRENT | MCL_FUTURE)` because locking future heap/stack/SQLite
+/// allocations against finite `RLIMIT_MEMLOCK` (e.g., on CachyOS/zram systems) causes
+/// delayed `ENOMEM` aborts under `panic = "abort"`. Sensitive keys use `Zeroize` +
+/// `MADV_DONTDUMP` instead.
 pub fn lock_process_memory() {
     #[cfg(target_os = "linux")]
     {
         if !MEMORY_LOCKED.swap(true, Ordering::SeqCst) {
-            unsafe {
-                // MCL_CURRENT = 1, MCL_FUTURE = 2
-                let res = libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE);
-                if res == 0 {
-                    info!("Process memory locked via mlockall (swap paging disabled)");
-                } else {
-                    // Graceful fallback if RLIMIT_MEMLOCK is constrained
-                    let err = std::io::Error::last_os_error();
-                    debug!(
-                        "mlockall returned {}: continuing with standard virtual memory",
-                        err
-                    );
-                }
-            }
+            debug!("Process-wide mlockall disabled; per-buffer MADV_DONTDUMP and Zeroize active");
         }
     }
 }
 
-/// Marks a memory buffer with `mlock` and `MADV_DONTDUMP` to prevent paging to swap/zram
-/// and explicitly exclude it from process crash dumps and `/proc/<pid>/coredump_filter`.
+/// Marks a memory buffer with `MADV_DONTDUMP` to exclude it from process crash dumps
+/// and `/proc/<pid>/coredump_filter` without pinning stack pages via `mlock`.
 pub fn protect_sensitive_buffer(slice: &[u8]) {
     #[cfg(target_os = "linux")]
     {
@@ -60,7 +48,6 @@ pub fn protect_sensitive_buffer(slice: &[u8]) {
             unsafe {
                 let ptr = slice.as_ptr() as *mut libc::c_void;
                 let len = slice.len();
-                let _ = libc::mlock(ptr, len);
                 let _ = libc::madvise(ptr, len, libc::MADV_DONTDUMP);
             }
         }

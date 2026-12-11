@@ -1426,6 +1426,7 @@ async fn test_pairing_message_roundtrip() {
         origin_device: "cachyos-laptop".to_string(),
         pairing_pin: "998877".to_string(),
         request_id: "req-12345".to_string(),
+        listen_port: Some(54123),
     };
 
     let req_to_send = req_msg.clone();
@@ -1470,6 +1471,8 @@ async fn test_pairing_message_roundtrip() {
                     accepted: true,
                     device_name: "ubuntu-desktop".to_string(),
                     message: "Approved".to_string(),
+                    pairing_pin: Some("123456".to_string()),
+                    listen_port: Some(54123),
                 };
                 send_sync_message(&mut server_io, "CH_PAIRING_V1", &resp)
                     .await

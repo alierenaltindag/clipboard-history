@@ -1,16 +1,50 @@
 use clipboard_history_core::blob::{BlobStore, ThumbnailGenerator};
+use clipboard_history_core::config::AppConfig;
 use clipboard_history_core::domain::{ClipboardEntry, EntryType};
 use clipboard_history_core::error::Result;
 use clipboard_history_core::security::CryptoEngine;
 use clipboard_history_core::storage::SqliteRepository;
 use clipboard_history_core::sync::{
-    build_candidate_sync_addrs, clean_ip_address, read_sync_message, read_sync_message_with_pins,
-    send_sync_message, split_host_and_port, SyncMessage,
+    build_candidate_sync_addrs, clean_ip_address, is_public_pairing_pin, read_sync_message,
+    read_sync_message_with_pins, send_sync_message, split_host_and_port, SyncMessage,
 };
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
+
+/// Removes a peer and all of its IP/hostname aliases from local `config.toml` and `PeerTracker`.
+pub async fn purge_local_peer(
+    config: &Arc<RwLock<AppConfig>>,
+    peer_tracker: &crate::peer_discovery::PeerTracker,
+    identifiers: &[String],
+) {
+    let mut all_ids: Vec<String> = identifiers.to_vec();
+    for id in identifiers {
+        if id.trim().is_empty() {
+            continue;
+        }
+        let (addrs, names) = peer_tracker.find_aliases(id).await;
+        all_ids.extend(addrs);
+        all_ids.extend(names);
+    }
+
+    let purged_tokens = {
+        let mut cfg = config.write().await;
+        let purged = cfg.sync.purge_peer(&all_ids);
+        let _ = cfg.save(AppConfig::config_path());
+        purged
+    };
+
+    for id in &all_ids {
+        if !id.trim().is_empty() {
+            peer_tracker.remove_peer(id).await;
+        }
+    }
+    for tok in &purged_tokens {
+        peer_tracker.remove_peer(tok).await;
+    }
+}
 
 /// Decrypt entry text/html if encrypted at rest, so it can be sent plain in transit
 pub fn decrypt_entry_for_transit(
@@ -367,20 +401,40 @@ pub async fn handle_incoming_entry_sync(
     Ok(())
 }
 
-/// Performs a complete mutual two-way history synchronization with a peer.
-#[allow(clippy::too_many_arguments)]
-pub async fn perform_mutual_history_sync(
+pub struct MutualSyncContext {
+    pub repo: SqliteRepository,
+    pub blob_store: BlobStore,
+    pub crypto: Arc<CryptoEngine>,
+    pub encryption_enabled: bool,
+    pub max_entries: usize,
+    pub echo_tracker: SyncedEchoTracker,
+    pub cleanup: Option<(Arc<RwLock<AppConfig>>, crate::peer_discovery::PeerTracker)>,
+}
+
+/// Performs a complete mutual two-way history synchronization with a peer,
+/// optionally purging local pairing state if the remote peer reports `"not paired"`.
+pub async fn perform_mutual_history_sync_tracked(
     peer_address: &str,
     pin: &str,
     my_dev_name: &str,
-    repo: SqliteRepository,
-    blob_store: BlobStore,
-    crypto: Arc<CryptoEngine>,
-    encryption_enabled: bool,
-    max_entries: usize,
-    echo_tracker: SyncedEchoTracker,
+    ctx: MutualSyncContext,
 ) -> bool {
-    let candidate_addrs = build_candidate_sync_addrs(peer_address, 54123);
+    let MutualSyncContext {
+        repo,
+        blob_store,
+        crypto,
+        encryption_enabled,
+        max_entries,
+        echo_tracker,
+        cleanup,
+    } = ctx;
+    let (default_port, default_pin) = if let Some((ref cfg_arc, _)) = cleanup {
+        let cfg = cfg_arc.read().await;
+        (cfg.sync.listen_port, cfg.sync.pairing_pin.clone())
+    } else {
+        (54123, pin.to_string())
+    };
+    let candidate_addrs = build_candidate_sync_addrs(peer_address, default_port);
 
     let mut connected_stream = None;
     for addr in &candidate_addrs {
@@ -435,21 +489,43 @@ pub async fn perform_mutual_history_sync(
             return false;
         }
     }
-    match tokio::time::timeout(Duration::from_secs(5), read_sync_message(&mut reader, pin)).await {
-        Ok(Ok(SyncMessage::AuthResponse { success: true, .. })) => {}
-        Ok(Ok(SyncMessage::AuthResponse {
-            success: false,
-            message,
-            ..
-        })) => {
+    let session_pin = match tokio::time::timeout(
+        Duration::from_secs(5),
+        read_sync_message_with_pins(&mut reader, &[pin], &default_pin),
+    )
+    .await
+    {
+        Ok(Ok((SyncMessage::AuthResponse { success: true, .. }, matched_pin))) => matched_pin,
+        Ok(Ok((
+            SyncMessage::AuthResponse {
+                success: false,
+                device_name: peer_dev,
+                message,
+            },
+            matched_pin,
+        ))) => {
             warn!(
                 "Mutual history sync auth rejected by {}: {}",
                 peer_address, message
             );
             let _ = writer.shutdown().await;
+            if message.contains("not paired") && !is_public_pairing_pin(&matched_pin) {
+                if let Some((ref cfg_arc, ref tracker)) = cleanup {
+                    info!(
+                        "Peer '{}' ({}) reported not paired during mutual sync; purging local pairing.",
+                        peer_dev, peer_address
+                    );
+                    purge_local_peer(
+                        cfg_arc,
+                        tracker,
+                        &[peer_address.to_string(), peer_dev],
+                    )
+                    .await;
+                }
+            }
             return false;
         }
-        Ok(Ok(other)) => {
+        Ok(Ok((other, _))) => {
             warn!(
                 "Unexpected auth response during mutual history sync with {}: {:?}",
                 peer_address, other
@@ -473,14 +549,14 @@ pub async fn perform_mutual_history_sync(
             let _ = writer.shutdown().await;
             return false;
         }
-    }
+    };
 
     info!("Starting mutual history sync with peer {}", peer_address);
 
     // 2. Stream our history entries to the peer
     let _ = stream_history_to_writer(
         &mut writer,
-        pin,
+        &session_pin,
         my_dev_name,
         &repo,
         &blob_store,
@@ -497,7 +573,7 @@ pub async fn perform_mutual_history_sync(
     };
     match tokio::time::timeout(
         Duration::from_secs(5),
-        send_sync_message(&mut writer, pin, &sync_req),
+        send_sync_message(&mut writer, &session_pin, &sync_req),
     )
     .await
     {
@@ -520,8 +596,11 @@ pub async fn perform_mutual_history_sync(
     // 4. Receive peer's history entries until HistorySyncComplete or timeout
     let mut received_count = 0;
     loop {
-        match tokio::time::timeout(Duration::from_secs(10), read_sync_message(&mut reader, pin))
-            .await
+        match tokio::time::timeout(
+            Duration::from_secs(10),
+            read_sync_message(&mut reader, &session_pin),
+        )
+        .await
         {
             Ok(Ok(msg)) => match msg {
                 SyncMessage::EntrySync {
@@ -640,6 +719,16 @@ pub fn broadcast_sync_message(
     known_peers: &[(String, String)],
     msg: SyncMessage,
 ) {
+    broadcast_sync_message_tracked(cfg, known_peers, msg, None);
+}
+
+/// Broadcasts a SyncMessage with optional local pairing purge if a remote peer reports `"not paired"`.
+pub fn broadcast_sync_message_tracked(
+    cfg: &clipboard_history_core::config::SyncConfig,
+    known_peers: &[(String, String)],
+    msg: SyncMessage,
+    cleanup: Option<(Arc<RwLock<AppConfig>>, crate::peer_discovery::PeerTracker)>,
+) {
     if !cfg.enabled {
         return;
     }
@@ -675,15 +764,19 @@ pub fn broadcast_sync_message(
         add_target(addr, dev_name);
     }
 
-    // 2. Add configured manual peer addresses
+    // 2. Add configured manual peer addresses ONLY if trusted
     for peer in &cfg.peer_addresses {
-        add_target(peer, "");
+        let known_name = cfg.name_for_peer(peer).unwrap_or_default();
+        if cfg.is_peer_trusted(peer, &known_name) {
+            add_target(peer, &known_name);
+        }
     }
 
     // 3. Add any IP addresses directly in trusted_peers
     for peer in &cfg.trusted_peers {
         if peer.contains('.') || peer.contains(':') {
-            add_target(peer, "");
+            let known_name = cfg.name_for_peer(peer).unwrap_or_default();
+            add_target(peer, &known_name);
         }
     }
 
@@ -714,6 +807,7 @@ pub fn broadcast_sync_message(
         let listen_port = cfg.listen_port;
         let my_dev_name = cfg.device_name.clone();
         let msg = msg.clone();
+        let cleanup_peer = cleanup.clone();
         tokio::spawn(async move {
             let candidate_peers = build_candidate_sync_addrs(&peer, listen_port);
             let mut delivered = false;
@@ -794,16 +888,32 @@ pub fn broadcast_sync_message(
                             Ok(Ok((
                                 SyncMessage::AuthResponse {
                                     success: false,
+                                    device_name: peer_dev,
                                     message,
-                                    ..
                                 },
-                                _,
+                                matched_pin,
                             ))) => {
                                 warn!(
                                     "Sync authentication rejected by peer at {}: {}",
                                     candidate, message
                                 );
                                 let _ = writer.shutdown().await;
+                                if message.contains("not paired")
+                                    && !is_public_pairing_pin(&matched_pin)
+                                {
+                                    if let Some((ref cfg_arc, ref tracker)) = cleanup_peer {
+                                        info!(
+                                            "Peer at {} reported not paired during broadcast; purging local pairing.",
+                                            candidate
+                                        );
+                                        purge_local_peer(
+                                            cfg_arc,
+                                            tracker,
+                                            &[peer.clone(), candidate.clone(), peer_dev],
+                                        )
+                                        .await;
+                                    }
+                                }
                                 aborted_by_auth = true;
                                 break;
                             }

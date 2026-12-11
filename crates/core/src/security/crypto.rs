@@ -35,46 +35,125 @@ impl CryptoEngine {
         Self { cipher }
     }
 
-    /// Loads an existing 256-bit key from `key_path` or generates a new one with 0600 POSIX permissions.
+    fn read_existing_key(path: &Path) -> Result<Self, CryptoError> {
+        let mut last_err = None;
+        for attempt in 0..10 {
+            match OpenOptions::new().read(true).open(path) {
+                Ok(mut file) => {
+                    let mut key_bytes = Zeroizing::new([0u8; 32]);
+                    match file.read_exact(key_bytes.as_mut_slice()) {
+                        Ok(()) => return Ok(Self::new_from_key(*key_bytes)),
+                        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && attempt < 9 => {
+                            last_err = Some(e);
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Err(e) => return Err(CryptoError::Io(e)),
+                    }
+                }
+                Err(e) => return Err(CryptoError::Io(e)),
+            }
+        }
+        Err(CryptoError::Io(last_err.unwrap_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "Incomplete key file")
+        })))
+    }
+
+    /// Loads an existing 256-bit key from `key_path` or atomically generates a new one with 0600 POSIX permissions.
     pub fn load_or_create<P: AsRef<Path>>(key_path: P) -> Result<Self, CryptoError> {
         let path = key_path.as_ref();
-        if path.exists() {
-            let mut file = OpenOptions::new().read(true).open(path)?;
-            let mut key_bytes = Zeroizing::new([0u8; 32]);
-            file.read_exact(key_bytes.as_mut_slice())?;
-            Ok(Self::new_from_key(*key_bytes))
-        } else {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-                }
+        match Self::read_existing_key(path) {
+            Ok(engine) => return Ok(engine),
+            Err(CryptoError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
             }
+        }
 
-            let mut key_bytes = Zeroizing::new([0u8; 32]);
-            let raw_key = Aes256Gcm::generate_key(&mut OsRng);
-            key_bytes.copy_from_slice(&raw_key);
+        let mut key_bytes = Zeroizing::new([0u8; 32]);
+        let raw_key = Aes256Gcm::generate_key(&mut OsRng);
+        key_bytes.copy_from_slice(&raw_key);
 
+        let nonce_suffix = uuid::Uuid::new_v4();
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("secret.key");
+        let tmp_path = path.with_file_name(format!(
+            ".{}.tmp.{}.{}",
+            file_name,
+            std::process::id(),
+            nonce_suffix
+        ));
+
+        let create_res = {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
-                let mut file = OpenOptions::new()
+                OpenOptions::new()
                     .write(true)
                     .create_new(true)
                     .mode(0o600)
-                    .open(path)?;
-                file.write_all(key_bytes.as_slice())?;
+                    .open(&tmp_path)
             }
-
             #[cfg(not(unix))]
             {
-                let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-                file.write_all(key_bytes.as_slice())?;
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp_path)
             }
+        };
 
-            Ok(Self::new_from_key(*key_bytes))
+        let mut tmp_file = create_res?;
+        if let Err(e) = tmp_file
+            .write_all(key_bytes.as_slice())
+            .and_then(|_| tmp_file.sync_all())
+        {
+            drop(tmp_file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(CryptoError::Io(e));
+        }
+        drop(tmp_file);
+
+        let link_res = fs::hard_link(&tmp_path, path);
+        let _ = fs::remove_file(&tmp_path);
+
+        match link_res {
+            Ok(()) => Ok(Self::new_from_key(*key_bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Self::read_existing_key(path),
+            Err(_) => {
+                // Fallback if hard_link is unsupported on the underlying filesystem
+                #[cfg(unix)]
+                let direct_res = {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(path)
+                };
+                #[cfg(not(unix))]
+                let direct_res = OpenOptions::new().write(true).create_new(true).open(path);
+
+                match direct_res {
+                    Ok(mut file) => {
+                        file.write_all(key_bytes.as_slice())?;
+                        file.sync_all()?;
+                        Ok(Self::new_from_key(*key_bytes))
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        Self::read_existing_key(path)
+                    }
+                    Err(e) => Err(CryptoError::Io(e)),
+                }
+            }
         }
     }
 
@@ -240,5 +319,38 @@ impl CryptoEngine {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_concurrent_load_or_create_no_race() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key_path = dir.path().join("secret.key");
+
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let p = key_path.clone();
+                std::thread::spawn(move || CryptoEngine::load_or_create(&p).expect("load_or_create"))
+            })
+            .collect();
+
+        let engines: Vec<CryptoEngine> = handles
+            .into_iter()
+            .map(|h| h.join().expect("thread join"))
+            .collect();
+
+        let ct = engines[0]
+            .encrypt_str("cachyos-concurrent-key-check")
+            .expect("encrypt");
+        for engine in &engines[1..] {
+            assert_eq!(
+                engine.decrypt_str(&ct).expect("decrypt"),
+                "cachyos-concurrent-key-check"
+            );
+        }
     }
 }

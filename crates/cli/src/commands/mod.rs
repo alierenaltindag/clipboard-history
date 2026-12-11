@@ -1,6 +1,7 @@
 pub mod daemon_ctrl;
 pub mod entries;
 pub mod snippets;
+pub mod sync;
 pub mod transforms;
 pub mod update;
 
@@ -12,6 +13,7 @@ pub use entries::{
     handle_pin, handle_search, handle_unpin,
 };
 pub use snippets::{handle_snippets, SnippetAction};
+pub use sync::{handle_sync, SyncAction};
 pub use transforms::{handle_clean_url, handle_diff, handle_join, handle_ocr};
 pub use update::{handle_update, UpdateAction};
 

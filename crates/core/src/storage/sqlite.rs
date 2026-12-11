@@ -408,15 +408,42 @@ impl SqliteRepository {
         Ok(results)
     }
 
-    pub fn search(
-        &self,
-        query_text: &str,
+    fn is_fts_eligible(text: &str) -> bool {
+        text.chars().any(|c| c.is_alphanumeric())
+            && text
+                .chars()
+                .all(|c| c.is_alphanumeric() || c.is_whitespace() || c == '_' || c == '-')
+    }
+
+    fn build_fts_query(text: &str) -> String {
+        text.split_whitespace()
+            .filter(|tok| !tok.is_empty())
+            .map(|tok| format!("\"{}\"*", tok.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn escape_like_pattern(text: &str) -> String {
+        let mut escaped = String::with_capacity(text.len() + 4);
+        for ch in text.chars() {
+            match ch {
+                '\\' | '%' | '_' => {
+                    escaped.push('\\');
+                    escaped.push(ch);
+                }
+                _ => escaped.push(ch),
+            }
+        }
+        format!("%{}%", escaped)
+    }
+
+    fn run_filtered_search_query(
+        conn: &Connection,
+        parsed: &ParsedSearchQuery,
+        text_clause: Option<(&str, Vec<Box<dyn rusqlite::ToSql>>)>,
         limit: usize,
         offset: usize,
     ) -> Result<Vec<ClipboardEntry>> {
-        let parsed = ParsedSearchQuery::parse(query_text);
-        let conn = self.conn();
-
         let mut query = String::from(
             r#"
             SELECT id, content_hash, entry_type, preview, text_content, html_content,
@@ -433,9 +460,9 @@ impl SqliteRepository {
             param_values.push(Box::new(et.to_string()));
         }
 
-        if let Some(app) = parsed.source_app {
-            query.push_str(" AND LOWER(coalesce(source_app, '')) LIKE ?");
-            param_values.push(Box::new(format!("%{}%", app.to_lowercase())));
+        if let Some(ref app) = parsed.source_app {
+            query.push_str(" AND LOWER(coalesce(source_app, '')) LIKE ? ESCAPE '\\'");
+            param_values.push(Box::new(Self::escape_like_pattern(&app.to_lowercase())));
         }
 
         if let Some(pinned) = parsed.is_pinned {
@@ -447,17 +474,9 @@ impl SqliteRepository {
             query.push_str(" AND source_app = 'Snippet'");
         }
 
-        let text = parsed.text_query.trim();
-        if !text.is_empty() {
-            let fts_token = format!("\"{}\"*", text.replace('"', "\"\""));
-            let pattern = format!("%{}%", text);
-            query.push_str(
-                " AND (id IN (SELECT id FROM entries_fts WHERE entries_fts MATCH ?) OR preview LIKE ? OR text_content LIKE ? OR source_app LIKE ?)"
-            );
-            param_values.push(Box::new(fts_token));
-            param_values.push(Box::new(pattern.clone()));
-            param_values.push(Box::new(pattern.clone()));
-            param_values.push(Box::new(pattern));
+        if let Some((clause, extra_params)) = text_clause {
+            query.push_str(clause);
+            param_values.extend(extra_params);
         }
 
         query.push_str(" ORDER BY is_pinned DESC, last_used_at DESC LIMIT ? OFFSET ?");
@@ -476,6 +495,65 @@ impl SqliteRepository {
         }
 
         Ok(results)
+    }
+
+    pub fn search(
+        &self,
+        query_text: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<ClipboardEntry>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let parsed = ParsedSearchQuery::parse(query_text);
+        let conn = self.conn();
+        let text = parsed.text_query.trim();
+
+        if text.is_empty() {
+            return Self::run_filtered_search_query(&conn, &parsed, None, limit, offset);
+        }
+
+        // Phase 1: Indexed FTS5 MATCH first for eligible queries without full-table LIKE OR scan
+        if Self::is_fts_eligible(text) {
+            let fts_query = Self::build_fts_query(text);
+            if !fts_query.is_empty() {
+                let fts_params: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(fts_query)];
+                if let Ok(results) = Self::run_filtered_search_query(
+                    &conn,
+                    &parsed,
+                    Some((
+                        " AND id IN (SELECT id FROM entries_fts WHERE entries_fts MATCH ?)",
+                        fts_params,
+                    )),
+                    limit,
+                    offset,
+                ) {
+                    if !results.is_empty() || offset > 0 {
+                        return Ok(results);
+                    }
+                }
+            }
+        }
+
+        // Phase 2: Parameterized LIKE fallback only when FTS5 cannot match (substrings/punctuation)
+        let pattern = Self::escape_like_pattern(text);
+        let like_params: Vec<Box<dyn rusqlite::ToSql>> = vec![
+            Box::new(pattern.clone()),
+            Box::new(pattern.clone()),
+            Box::new(pattern),
+        ];
+        Self::run_filtered_search_query(
+            &conn,
+            &parsed,
+            Some((
+                " AND (preview LIKE ? ESCAPE '\\' OR text_content LIKE ? ESCAPE '\\' OR source_app LIKE ? ESCAPE '\\')",
+                like_params,
+            )),
+            limit,
+            offset,
+        )
     }
 
     pub fn set_pinned(&self, id: &str, pinned: bool) -> Result<()> {
@@ -1184,5 +1262,48 @@ mod tests {
             Some("$ENC$existing_ciphertext")
         );
         assert!(saved_dup[0].last_used_at > first.last_used_at);
+    }
+
+    #[test]
+    fn test_fts5_first_search_and_like_fallback() {
+        let repo = SqliteRepository::open_in_memory().unwrap();
+        let e1 = ClipboardEntry::new_text(
+            "PostgreSQL cluster deployment credentials".to_string(),
+            "hash_pg".to_string(),
+            vec!["text/plain".to_string()],
+            Some("alacritty".to_string()),
+        );
+        let e2 = ClipboardEntry::new_text(
+            "Wildcard 50% discount & promo_code".to_string(),
+            "hash_pct".to_string(),
+            vec!["text/plain".to_string()],
+            Some("firefox".to_string()),
+        );
+        let e3 = ClipboardEntry::new_text(
+            "Türkçe karakter testi: ğüşıöç".to_string(),
+            "hash_tr".to_string(),
+            vec!["text/plain".to_string()],
+            None,
+        );
+        repo.insert_or_update(&e1).unwrap();
+        repo.insert_or_update(&e2).unwrap();
+        repo.insert_or_update(&e3).unwrap();
+
+        // FTS5 indexed prefix & multi-token query
+        assert_eq!(repo.search("PostgreSQL cred", 10, 0).unwrap().len(), 1);
+        assert_eq!(
+            repo.search("app:alacritty PostgreSQL", 10, 0)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(repo.search("ğüşıöç", 10, 0).unwrap().len(), 1);
+
+        // Punctuation/wildcard routes safely to LIKE fallback
+        assert_eq!(repo.search("50%", 10, 0).unwrap().len(), 1);
+        // Mid-word substring falls back to LIKE when FTS5 yields empty
+        assert_eq!(repo.search("greSQL", 10, 0).unwrap().len(), 1);
+        // Limit 0 short-circuits cleanly
+        assert!(repo.search("PostgreSQL", 0, 0).unwrap().is_empty());
     }
 }

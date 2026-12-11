@@ -5,7 +5,8 @@ use clipboard_history_core::ipc::{IpcClient, IpcRequest, IpcResponse};
 use gdk4::prelude::*;
 use gtk4::prelude::*;
 use libadwaita::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::Rc;
 use tracing::info;
 
@@ -213,6 +214,10 @@ impl SettingsDialog {
             if let Some(disp) = gdk4::Display::default() {
                 disp.clipboard().set_text(&ip_to_copy);
             }
+            let ip_c = ip_to_copy.clone();
+            glib::MainContext::default().spawn_local(async move {
+                let _ = clipboard_history_core::copy_to_system_clipboard(&ip_c).await;
+            });
             btn_ip_c.set_icon_name("emblem-ok-symbolic");
             let b_reset = btn_ip_c.clone();
             glib::timeout_add_local_once(std::time::Duration::from_secs(2), move || {
@@ -461,8 +466,13 @@ impl SettingsDialog {
             Self::save_and_sync(&cfg_ret.borrow());
         });
 
+        let suppress_sync_toggle = Rc::new(Cell::new(false));
         let cfg_sync = Rc::clone(&cfg_cell);
+        let suppress_for_toggle = Rc::clone(&suppress_sync_toggle);
         sync_toggle_row.connect_active_notify(move |row| {
+            if suppress_for_toggle.get() {
+                return;
+            }
             cfg_sync.borrow_mut().sync.enabled = row.is_active();
             Self::save_and_sync(&cfg_sync.borrow());
         });
@@ -736,56 +746,66 @@ impl SettingsDialog {
             crate::app::restart_gui_application(true);
         });
 
-        // Query discovered peers from daemon with manual scan and pairing support
+        // Query discovered & paired peers from daemon with manual scan and pairing support
         let refresh_peers_cell: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+        let render_manual_peers: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+        let pairing_in_flight: Rc<RefCell<HashSet<String>>> =
+            Rc::new(RefCell::new(HashSet::new()));
         let cfg_for_refresh = Rc::clone(&cfg_cell);
         let refresh_peers: Rc<dyn Fn()> = {
             let peers_box = peers_box.clone();
             let cfg_ref = Rc::clone(&cfg_for_refresh);
             let holder = Rc::clone(&refresh_peers_cell);
+            let manual_holder = Rc::clone(&render_manual_peers);
+            let in_flight_ref = Rc::clone(&pairing_in_flight);
+            let toggle_row_ref = sync_toggle_row.clone();
+            let suppress_toggle_ref = Rc::clone(&suppress_sync_toggle);
             Rc::new(move || {
                 let box_clone = peers_box.clone();
                 let cfg_inner = Rc::clone(&cfg_ref);
                 let holder_inner = Rc::clone(&holder);
+                let manual_inner = Rc::clone(&manual_holder);
+                let in_flight_inner = Rc::clone(&in_flight_ref);
+                let toggle_row = toggle_row_ref.clone();
+                let suppress_toggle = Rc::clone(&suppress_toggle_ref);
 
                 glib::MainContext::default().spawn_local(async move {
                     let mut pending_pairings = Vec::new();
-                    let mut trusted_peers = Vec::new();
-                    let mut discovered_peers = Vec::new();
+                    let mut detailed_peers = Vec::new();
 
                     if let Ok(client) = IpcClient::connect().await {
                         if let Ok(IpcResponse::Config(c)) =
                             client.send(&IpcRequest::GetConfig).await
                         {
+                            let sync_enabled = c.sync.enabled;
                             *cfg_inner.borrow_mut() = *c;
+                            if toggle_row.is_active() != sync_enabled {
+                                suppress_toggle.set(true);
+                                toggle_row.set_active(sync_enabled);
+                                suppress_toggle.set(false);
+                            }
                         }
                         if let Ok(IpcResponse::PendingPairings(p)) =
                             client.send(&IpcRequest::GetPendingPairingRequests).await
                         {
                             pending_pairings = p;
                         }
-                        if let Ok(IpcResponse::TrustedPeers(t)) =
-                            client.send(&IpcRequest::GetTrustedPeers).await
+                        if let Ok(IpcResponse::DetailedPeers(d)) =
+                            client.send(&IpcRequest::GetDetailedPeers).await
                         {
-                            trusted_peers = t;
-                        }
-                        if let Ok(IpcResponse::SyncPeers(d)) =
-                            client.send(&IpcRequest::GetSyncPeers).await
-                        {
-                            discovered_peers = d;
+                            detailed_peers = d;
                         }
                     }
 
-                    let manual_peers = cfg_inner.borrow().sync.peer_addresses.clone();
+                    if let Some(ref render_manual) = *manual_inner.borrow() {
+                        render_manual();
+                    }
 
                     while let Some(child) = box_clone.first_child() {
                         box_clone.remove(&child);
                     }
 
-                    let has_items = !pending_pairings.is_empty()
-                        || !discovered_peers.is_empty()
-                        || !trusted_peers.is_empty()
-                        || !manual_peers.is_empty();
+                    let has_items = !pending_pairings.is_empty() || !detailed_peers.is_empty();
 
                     if !has_items {
                         let empty_row = libadwaita::ActionRow::new();
@@ -885,102 +905,60 @@ impl SettingsDialog {
                         box_clone.append(&row);
                     }
 
-                    // 2. Discovered, manual, and trusted peers
-                    struct PeerEntry {
-                        display_name: String,
-                        addr: String,
-                        is_trusted: bool,
-                    }
-
-                    let mut peer_map: Vec<PeerEntry> = Vec::new();
-
-                    let check_trusted = |addr: &str, name: &str| -> bool {
-                        is_peer_trusted_match(&trusted_peers, addr, name)
-                    };
-
-                    for p in discovered_peers {
-                        let (name, addr) = if let Some(idx) = p.rfind(" (") {
-                            let name = p[..idx].trim().to_string();
-                            let rest = p[idx + 2..].trim_end_matches(')').trim().to_string();
-                            (name, rest)
-                        } else {
-                            (String::new(), p)
-                        };
-
-                        let trusted = check_trusted(&addr, &name);
-                        peer_map.push(PeerEntry {
-                            display_name: if name.is_empty() { addr.clone() } else { name },
-                            addr,
-                            is_trusted: trusted,
-                        });
-                    }
-
-                    for m in manual_peers {
-                        let clean_m = clipboard_history_core::sync::clean_ip_address(&m);
-                        let already_present = peer_map.iter().any(|p| {
-                            let clean_p = clipboard_history_core::sync::clean_ip_address(&p.addr);
-                            p.addr == m || (!clean_m.is_empty() && clean_p == clean_m)
-                        });
-                        if !already_present {
-                            let trusted = check_trusted(&m, "");
-                            peer_map.push(PeerEntry {
-                                display_name: m.clone(),
-                                addr: m,
-                                is_trusted: trusted,
-                            });
-                        }
-                    }
-
-                    for t in &trusted_peers {
-                        let clean_t = clipboard_history_core::sync::clean_ip_address(t);
-                        let already_present = peer_map.iter().any(|p| {
-                            let clean_p = clipboard_history_core::sync::clean_ip_address(&p.addr);
-                            p.addr == *t || (!clean_t.is_empty() && clean_p == clean_t)
-                        });
-                        if (t.contains('.') || t.contains(':')) && !already_present {
-                            peer_map.push(PeerEntry {
-                                display_name: t.clone(),
-                                addr: t.clone(),
-                                is_trusted: true,
-                            });
-                        }
-                    }
-
-                    for peer in peer_map {
+                    // 2. Discovered, manual, and trusted peers with live online/offline state
+                    for peer in detailed_peers {
                         let row = libadwaita::ActionRow::new();
-                        row.set_title(&peer.display_name);
-                        row.set_subtitle(&peer.addr);
+                        let display_name = if peer.device_name.trim().is_empty() {
+                            peer.address.clone()
+                        } else {
+                            peer.device_name.clone()
+                        };
+                        row.set_title(&display_name);
 
                         if peer.is_trusted {
-                            let badge = gtk4::Label::new(Some("✓ Paired (Active Sync)"));
-                            badge.add_css_class("success");
+                            let badge = gtk4::Label::new(None);
                             badge.add_css_class("caption");
+                            match (peer.is_online, peer.sync_enabled) {
+                                (true, true) => {
+                                    badge.set_text("● Online — Active Sync");
+                                    badge.add_css_class("success");
+                                    row.set_subtitle(&peer.address);
+                                }
+                                (true, false) => {
+                                    badge.set_text("○ Paired (Sync Disabled)");
+                                    badge.add_css_class("warning");
+                                    row.set_subtitle(&peer.address);
+                                }
+                                (false, _) => {
+                                    badge.set_text("○ Offline");
+                                    badge.add_css_class("dim-label");
+                                    row.set_subtitle(&format!(
+                                        "{} • Device Powered Off / Unreachable",
+                                        peer.address
+                                    ));
+                                }
+                            }
                             row.add_suffix(&badge);
 
                             let unpair_btn = gtk4::Button::with_label("Unpair");
                             unpair_btn.add_css_class("flat");
-                            let addr_unpair = peer.addr.clone();
-                            let name_unpair = peer.display_name.clone();
+                            let unpair_id = if !peer.clean_ip.is_empty() {
+                                peer.clean_ip.clone()
+                            } else {
+                                display_name.clone()
+                            };
                             let holder_unp = Rc::clone(&holder_inner);
                             unpair_btn.connect_clicked(move |btn| {
                                 btn.set_sensitive(false);
-                                let a = addr_unpair.clone();
-                                let n = name_unpair.clone();
+                                let id = unpair_id.clone();
                                 let h = Rc::clone(&holder_unp);
                                 glib::MainContext::default().spawn_local(async move {
                                     if let Ok(client) = IpcClient::connect().await {
                                         let _ = client
                                             .send(&IpcRequest::UnpairPeer {
-                                                peer_identifier: a.clone(),
+                                                peer_identifier: id,
                                             })
                                             .await;
-                                        if n != a && !n.is_empty() {
-                                            let _ = client
-                                                .send(&IpcRequest::UnpairPeer {
-                                                    peer_identifier: n,
-                                                })
-                                                .await;
-                                        }
                                     }
                                     if let Some(ref f) = *h.borrow() {
                                         f();
@@ -989,103 +967,135 @@ impl SettingsDialog {
                             });
                             row.add_suffix(&unpair_btn);
                         } else {
-                            let pair_btn = gtk4::Button::with_label("Send Pair Request");
+                            let flight_key = if !peer.clean_ip.is_empty() {
+                                peer.clean_ip.clone()
+                            } else {
+                                peer.address.clone()
+                            };
+                            let is_pending_send = in_flight_inner.borrow().contains(&flight_key);
+                            let pair_btn = gtk4::Button::with_label(if is_pending_send {
+                                "Sending Request..."
+                            } else {
+                                "Send Pair Request"
+                            });
                             pair_btn.add_css_class("suggested-action");
 
-                            let addr_pair = peer.addr.clone();
-                            let holder_pair = Rc::clone(&holder_inner);
-                            let btn_pair = pair_btn.clone();
-                            let row_pair = row.clone();
+                            if is_pending_send {
+                                pair_btn.set_sensitive(false);
+                                row.set_subtitle("Waiting for remote confirmation (45s)...");
+                                row.set_activatable(false);
+                            } else {
+                                row.set_subtitle(&peer.address);
+                                let addr_pair = peer.address.clone();
+                                let key_pair = flight_key.clone();
+                                let holder_pair = Rc::clone(&holder_inner);
+                                let in_flight_pair = Rc::clone(&in_flight_inner);
+                                let btn_pair = pair_btn.clone();
+                                let row_pair = row.clone();
 
-                            let send_pair_action = {
-                                let addr_pair = addr_pair.clone();
-                                let holder_pair = Rc::clone(&holder_pair);
-                                let btn_pair = btn_pair.clone();
-                                let row_pair = row_pair.clone();
-                                move || {
-                                    btn_pair.set_sensitive(false);
-                                    btn_pair.set_label("Sending Request...");
-                                    row_pair.set_subtitle("Waiting for remote confirmation (45s)...");
-
-                                    let a = addr_pair.clone();
-                                    let h = Rc::clone(&holder_pair);
-                                    let b = btn_pair.clone();
-                                    let r = row_pair.clone();
-
-                                    glib::MainContext::default().spawn_local(async move {
-                                        if let Ok(client) = IpcClient::connect().await {
-                                            match client
-                                                .send(&IpcRequest::SendPairingRequest {
-                                                    peer_address: a.clone(),
-                                                })
-                                                .await
-                                            {
-                                                Ok(IpcResponse::PairingResult {
-                                                    success: true,
-                                                    message,
-                                                    ..
-                                                }) => {
-                                                    b.set_label("✓ Paired!");
-                                                    b.remove_css_class("suggested-action");
-                                                    b.add_css_class("success");
-                                                    r.set_subtitle(&message);
-                                                    glib::timeout_add_local_once(
-                                                        std::time::Duration::from_millis(1500),
-                                                        move || {
-                                                            if let Some(ref f) = *h.borrow() {
-                                                                f();
-                                                            }
-                                                        },
-                                                    );
-                                                }
-                                                Ok(IpcResponse::PairingResult {
-                                                    success: false,
-                                                    message,
-                                                    ..
-                                                }) => {
-                                                    b.set_label("Failed");
-                                                    b.set_tooltip_text(Some(&message));
-                                                    r.set_subtitle(&message);
-                                                    let h_fail = Rc::clone(&h);
-                                                    glib::timeout_add_local_once(
-                                                        std::time::Duration::from_secs(3),
-                                                        move || {
-                                                            if let Some(ref f) = *h_fail.borrow() {
-                                                                f();
-                                                            }
-                                                        },
-                                                    );
-                                                }
-                                                _ => {
-                                                    b.set_label("Error");
-                                                    let h_err = Rc::clone(&h);
-                                                    glib::timeout_add_local_once(
-                                                        std::time::Duration::from_secs(3),
-                                                        move || {
-                                                            if let Some(ref f) = *h_err.borrow() {
-                                                                f();
-                                                            }
-                                                        },
-                                                    );
-                                                }
-                                            }
-                                        } else {
-                                            b.set_label("IPC Error");
-                                            b.set_sensitive(true);
+                                let send_pair_action = {
+                                    let addr_pair = addr_pair.clone();
+                                    let key_pair = key_pair.clone();
+                                    let holder_pair = Rc::clone(&holder_pair);
+                                    let in_flight_pair = Rc::clone(&in_flight_pair);
+                                    let btn_pair = btn_pair.clone();
+                                    let row_pair = row_pair.clone();
+                                    move || {
+                                        if !in_flight_pair.borrow_mut().insert(key_pair.clone()) {
+                                            return;
                                         }
-                                    });
-                                }
-                            };
+                                        btn_pair.set_sensitive(false);
+                                        btn_pair.set_label("Sending Request...");
+                                        row_pair.set_subtitle(
+                                            "Waiting for remote confirmation (45s)...",
+                                        );
 
-                            let sp_clone = send_pair_action.clone();
-                            pair_btn.connect_clicked(move |_| {
-                                sp_clone();
-                            });
+                                        let a = addr_pair.clone();
+                                        let k = key_pair.clone();
+                                        let h = Rc::clone(&holder_pair);
+                                        let fl = Rc::clone(&in_flight_pair);
+                                        let b = btn_pair.clone();
+                                        let r = row_pair.clone();
 
-                            row.set_activatable(true);
-                            row.connect_activated(move |_| {
-                                send_pair_action();
-                            });
+                                        glib::MainContext::default().spawn_local(async move {
+                                            if let Ok(client) = IpcClient::connect().await {
+                                                match client
+                                                    .send(&IpcRequest::SendPairingRequest {
+                                                        peer_address: a.clone(),
+                                                    })
+                                                    .await
+                                                {
+                                                    Ok(IpcResponse::PairingResult {
+                                                        success: true,
+                                                        message,
+                                                        ..
+                                                    }) => {
+                                                        fl.borrow_mut().remove(&k);
+                                                        b.set_label("✓ Paired!");
+                                                        b.remove_css_class("suggested-action");
+                                                        b.add_css_class("success");
+                                                        r.set_subtitle(&message);
+                                                        glib::timeout_add_local_once(
+                                                            std::time::Duration::from_millis(1500),
+                                                            move || {
+                                                                if let Some(ref f) = *h.borrow() {
+                                                                    f();
+                                                                }
+                                                            },
+                                                        );
+                                                    }
+                                                    Ok(IpcResponse::PairingResult {
+                                                        success: false,
+                                                        message,
+                                                        ..
+                                                    }) => {
+                                                        fl.borrow_mut().remove(&k);
+                                                        b.set_label("Failed");
+                                                        b.set_tooltip_text(Some(&message));
+                                                        r.set_subtitle(&message);
+                                                        let h_fail = Rc::clone(&h);
+                                                        glib::timeout_add_local_once(
+                                                            std::time::Duration::from_secs(3),
+                                                            move || {
+                                                                if let Some(ref f) = *h_fail.borrow() {
+                                                                    f();
+                                                                }
+                                                            },
+                                                        );
+                                                    }
+                                                    _ => {
+                                                        fl.borrow_mut().remove(&k);
+                                                        b.set_label("Error");
+                                                        let h_err = Rc::clone(&h);
+                                                        glib::timeout_add_local_once(
+                                                            std::time::Duration::from_secs(3),
+                                                            move || {
+                                                                if let Some(ref f) = *h_err.borrow() {
+                                                                    f();
+                                                                }
+                                                            },
+                                                        );
+                                                    }
+                                                }
+                                            } else {
+                                                fl.borrow_mut().remove(&k);
+                                                b.set_label("IPC Error");
+                                                b.set_sensitive(true);
+                                            }
+                                        });
+                                    }
+                                };
+
+                                let sp_clone = send_pair_action.clone();
+                                pair_btn.connect_clicked(move |_| {
+                                    sp_clone();
+                                });
+
+                                row.set_activatable(true);
+                                row.connect_activated(move |_| {
+                                    send_pair_action();
+                                });
+                            }
 
                             row.add_suffix(&pair_btn);
                         }
@@ -1125,7 +1135,9 @@ impl SettingsDialog {
                             None
                         }
                     } else {
-                        Some(clipboard_history_core::check_firewall_status())
+                        tokio::task::spawn_blocking(clipboard_history_core::check_firewall_status)
+                            .await
+                            .ok()
                     };
 
                     while let Some(child) = box_clone.first_child() {
@@ -1241,7 +1253,6 @@ impl SettingsDialog {
         });
 
         // Manual peers list management
-        let render_manual_peers: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
         let refresh_for_render = Rc::clone(&refresh_peers);
         let render_fn: Rc<dyn Fn()> = {
             let cfg_ref = Rc::clone(&cfg_cell);
@@ -1252,10 +1263,14 @@ impl SettingsDialog {
                 while let Some(child) = box_ref.first_child() {
                     box_ref.remove(&child);
                 }
-                let peers = cfg_ref.borrow().sync.peer_addresses.clone();
-                for (idx, addr) in peers.into_iter().enumerate() {
+                let sync_snapshot = cfg_ref.borrow().sync.clone();
+                for addr in &sync_snapshot.peer_addresses {
+                    let name_hint = sync_snapshot.name_for_peer(addr).unwrap_or_default();
+                    if sync_snapshot.is_peer_trusted(addr, &name_hint) {
+                        continue;
+                    }
                     let row = libadwaita::ActionRow::new();
-                    row.set_title(&addr);
+                    row.set_title(addr);
 
                     let del_btn = gtk4::Button::from_icon_name("user-trash-symbolic");
                     del_btn.add_css_class("flat");
@@ -1263,11 +1278,10 @@ impl SettingsDialog {
                     let cfg_del = Rc::clone(&cfg_ref);
                     let holder_del = Rc::clone(&holder);
                     let refresh_del = Rc::clone(&refresh_del_base);
+                    let addr_del = addr.clone();
                     del_btn.connect_clicked(move |_| {
                         let mut guard = cfg_del.borrow_mut();
-                        if idx < guard.sync.peer_addresses.len() {
-                            guard.sync.peer_addresses.remove(idx);
-                        }
+                        guard.sync.peer_addresses.retain(|p| p != &addr_del);
                         drop(guard);
                         Self::save_and_sync(&cfg_del.borrow());
                         if let Some(ref f) = *holder_del.borrow() {
@@ -1356,6 +1370,7 @@ impl SettingsDialog {
     }
 }
 
+#[cfg(test)]
 fn is_peer_trusted_match(trusted_peers: &[String], addr: &str, name: &str) -> bool {
     let clean_ip = clipboard_history_core::sync::clean_ip_address(addr);
     trusted_peers.iter().any(|t| {

@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.14] - 2026-12-11
+
+### Added
+- **LAN Pairing & Uninstall Lifecycle (`clipboard-history sync`)**:
+  - Added CLI subcommands `clipboard-history sync {peers, pair, pending, accept, reject, unpair, unpair-all}` with an offline fallback mode when the daemon is stopped.
+  - Added automatic unpair broadcasts on uninstallation across `scripts/uninstall.sh`, Arch `packaging/arch/clipboard-history.install` (`pre_remove`), Debian `DEBIAN/prerm`, and RPM `%preun` so removing the app notifies paired peers immediately.
+  - Added `IpcRequest::GetDetailedPeers` and `IpcRequest::UnpairAllPeers` plus persisted `sync.peer_names` and `CH_OFFLINE:v2` shutdown beacons so powered-off devices stay paired and clearly display `Offline` status instead of false active sync.
+
+### Fixed
+- **CachyOS Stability & Input Lag**:
+  - Removed `mlockall(MCL_CURRENT | MCL_FUTURE)` and stack `mlock` from `apply_process_memory_shield()` (prevented `RLIMIT_MEMLOCK` / zram `ENOMEM` abort-restart loops while keeping `MADV_DONTDUMP` and `PR_SET_DUMPABLE=0`).
+  - Made `CryptoEngine::load_or_create` atomic via temporary file, `sync_all`, and `hard_link`; added `flock` single-instance locking on daemon startup.
+  - Removed `400ms` focus-stealing `wl-paste` fallback polling, moved X11 connection/fetch off the Tokio runtime into `spawn_blocking` with timeouts, prevented `std::env::set_var` races in async contexts via `RESOLVED_DISPLAY_ENV`, and restored `systemctl --user show-environment` socket precedence (`wayland-1` vs `wayland-0`).
+  - Coalesced compositor `WindowFocusDetector` queries with singleflight locking and timeouts, skipped removed Plasma 6 `qdbus` calls, checked live `ydotoold` socket in `YdotoolInjector::is_available()`, fixed GTK `RefCell` `BorrowMutError` panics, prevented Wayland toggle flapping, and bumped paste settle delay to `150ms`.
+  - Fixed Arch `PKGBUILD` dependencies (`gtk4`, `libadwaita`, PNG icon symlinks), systemd `WantedBy=graphical-session.target` + `YDOTOOL_SOCKET`, and Hyprland `Super+C` `unbind` conflicts.
+- **Cross-OS LAN Sync & Pairing**:
+  - Fixed IPC client timeout and non-idempotent retry handling for interactive 45s `SendPairingRequest` and `UnpairAllPeers`.
+  - Allowed incoming pairing prompts even when `sync.enabled` is initially `false`, swapped listening ports and per-peer PINs symmetrically during handshake, fixed UDP `NotificationClosed` state resets, filtered virtual/VPN adapters, and improved UFW/Fedora firewall checks.
+
 ## [1.2.13] - 2026-11-19
 
 ### Added

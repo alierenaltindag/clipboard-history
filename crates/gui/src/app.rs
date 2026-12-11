@@ -1,11 +1,13 @@
 #[cfg(feature = "gtk")]
+use crate::focus_dismiss::{decide_toggle_action_for_window, ToggleAction};
+#[cfg(feature = "gtk")]
 use crate::window::ClipboardWindow;
 #[cfg(feature = "gtk")]
 use clipboard_history_core::config::AppConfig;
 #[cfg(feature = "gtk")]
 use gtk4::prelude::*;
 #[cfg(feature = "gtk")]
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 #[cfg(feature = "gtk")]
 use std::rc::Rc;
 #[cfg(feature = "gtk")]
@@ -42,8 +44,15 @@ impl ClipboardApp {
                 RefCell<std::collections::HashMap<String, gtk4::Window>>,
             > = Rc::new(RefCell::new(std::collections::HashMap::new()));
             let win_ref_dialog = Rc::clone(&win_startup);
+            let pairing_poll_in_flight = Rc::new(Cell::new(false));
 
             glib::timeout_add_local(std::time::Duration::from_millis(3000), move || {
+                if pairing_poll_in_flight.get() {
+                    return glib::ControlFlow::Continue;
+                }
+
+                pairing_poll_in_flight.set(true);
+                let in_flight = Rc::clone(&pairing_poll_in_flight);
                 let active_set = Rc::clone(&active_dialogs);
                 let active_wins = Rc::clone(&active_dialog_windows);
                 let win_r = Rc::clone(&win_ref_dialog);
@@ -88,6 +97,7 @@ impl ClipboardApp {
                             }
                         }
                     }
+                    in_flight.set(false);
                 });
                 glib::ControlFlow::Continue
             });
@@ -96,9 +106,11 @@ impl ClipboardApp {
         let last_toggle = Rc::new(RefCell::new(
             std::time::Instant::now() - std::time::Duration::from_secs(10),
         ));
+        let toggle_reopen_seq = Rc::new(Cell::new(0u64));
 
         let win_activate = Rc::clone(&window_cell);
         let toggle_act = Rc::clone(&last_toggle);
+        let seq_act = Rc::clone(&toggle_reopen_seq);
         app.connect_activate(move |_| {
             let now = std::time::Instant::now();
             if now.duration_since(*toggle_act.borrow()) < std::time::Duration::from_millis(450) {
@@ -106,17 +118,12 @@ impl ClipboardApp {
             }
             *toggle_act.borrow_mut() = now;
 
-            if let Some(win) = win_activate.borrow().as_ref() {
-                if win.window.is_visible() && win.window.is_active() {
-                    win.window.set_visible(false);
-                } else {
-                    win.present_near_cursor();
-                }
-            }
+            Self::handle_toggle_window(&win_activate, None, &seq_act);
         });
 
         let win_cmd = Rc::clone(&window_cell);
         let toggle_cmd = Rc::clone(&last_toggle);
+        let seq_cmd = Rc::clone(&toggle_reopen_seq);
         app.connect_command_line(move |_, cmd_line| {
             let args = cmd_line.arguments();
             let has_toggle = args.iter().any(|a| a == "--toggle" || a == "-t");
@@ -129,6 +136,8 @@ impl ClipboardApp {
                 // Silently initialize in background without presenting window
                 return 0;
             }
+
+            let activation_token = Self::extract_activation_token(cmd_line);
 
             if has_settings {
                 let win_settings = Rc::clone(&win_cmd);
@@ -149,26 +158,114 @@ impl ClipboardApp {
                 }
                 *toggle_cmd.borrow_mut() = now;
 
-                if let Some(win) = win_cmd.borrow().as_ref() {
-                    if win.window.is_visible() && win.window.is_active() {
-                        win.window.set_visible(false);
-                    } else {
-                        win.present_near_cursor();
-                    }
-                }
-            } else if let Some(win) = win_cmd.borrow().as_ref() {
+                Self::handle_toggle_window(&win_cmd, activation_token, &seq_cmd);
+            } else {
                 let now = std::time::Instant::now();
                 if now.duration_since(*toggle_cmd.borrow()) < std::time::Duration::from_millis(450)
                 {
                     return 0;
                 }
                 *toggle_cmd.borrow_mut() = now;
-                win.present_near_cursor();
+
+                let is_backgrounded = win_cmd.borrow().as_ref().is_some_and(|w| {
+                    w.window.is_visible()
+                        && !w.window.is_active()
+                        && w.has_been_active_since_present()
+                        && !w.was_recently_deactivated(std::time::Duration::from_millis(350))
+                });
+                if is_backgrounded {
+                    Self::handle_toggle_window(&win_cmd, activation_token, &seq_cmd);
+                } else if let Some(win) = win_cmd.borrow().as_ref() {
+                    win.present_near_cursor_with_token(activation_token.as_deref());
+                }
             }
             0
         });
 
         Self { app }
+    }
+
+    fn extract_activation_token(cmd_line: &gio::ApplicationCommandLine) -> Option<String> {
+        let from_env = cmd_line
+            .getenv("XDG_ACTIVATION_TOKEN")
+            .or_else(|| cmd_line.getenv("DESKTOP_STARTUP_ID"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        if from_env.is_some() {
+            return from_env;
+        }
+
+        cmd_line
+            .platform_data()
+            .and_then(|data| {
+                let dict = glib::VariantDict::new(Some(&data));
+                dict.lookup::<String>("desktop-startup-id").ok().flatten()
+            })
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn handle_toggle_window(
+        win_cell: &Rc<RefCell<Option<ClipboardWindow>>>,
+        activation_token: Option<String>,
+        reopen_seq: &Rc<Cell<u64>>,
+    ) {
+        let next_seq = reopen_seq.get().wrapping_add(1);
+        reopen_seq.set(next_seq);
+
+        let action = {
+            let guard = win_cell.borrow();
+            let Some(win) = guard.as_ref() else {
+                return;
+            };
+            decide_toggle_action_for_window(
+                win.window.is_visible(),
+                win.window.is_active(),
+                win.has_been_active_since_present(),
+                win.was_recently_deactivated(std::time::Duration::from_millis(350)),
+            )
+        };
+
+        match action {
+            ToggleAction::Hide => {
+                if let Some(win) = win_cell.borrow().as_ref() {
+                    win.hide_popup();
+                }
+            }
+            ToggleAction::UnmapAndPresent => {
+                let is_wayland = win_cell
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|w| ClipboardWindow::is_wayland_backend(Some(&w.window)));
+                if is_wayland {
+                    if let Some(win) = win_cell.borrow().as_ref() {
+                        win.hide_popup();
+                    }
+                    let win_reopen = Rc::clone(win_cell);
+                    let seq_cell = Rc::clone(reopen_seq);
+                    glib::idle_add_local_once(move || {
+                        if seq_cell.get() != next_seq {
+                            return;
+                        }
+                        if let Some(win) = win_reopen.borrow().as_ref() {
+                            win.present_near_cursor_with_token(activation_token.as_deref());
+                        }
+                    });
+                } else if let Some(win) = win_cell.borrow().as_ref() {
+                    win.present_near_cursor_with_token(activation_token.as_deref());
+                }
+            }
+            ToggleAction::Present => {
+                if let Some(win) = win_cell.borrow().as_ref() {
+                    if let Some(tok) = activation_token.as_deref() {
+                        win.present_near_cursor_with_token(Some(tok));
+                    } else {
+                        win.present_near_cursor();
+                    }
+                }
+            }
+        }
     }
 
     async fn fetch_config_or_default() -> AppConfig {

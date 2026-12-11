@@ -238,6 +238,8 @@ pub struct SyncConfig {
     pub trusted_peers: Vec<String>,
     #[serde(default)]
     pub peer_pins: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub peer_names: std::collections::HashMap<String, String>,
 }
 
 fn default_device_name() -> String {
@@ -272,11 +274,98 @@ impl Default for SyncConfig {
             peer_addresses: Vec::new(),
             trusted_peers: Vec::new(),
             peer_pins: std::collections::HashMap::new(),
+            peer_names: std::collections::HashMap::new(),
         }
     }
 }
 
 impl SyncConfig {
+    /// Records/updates the human-readable `device_name` for a paired peer's normalized IP.
+    pub fn set_peer_name(&mut self, peer_addr: &str, device_name: &str) {
+        let clean_ip = crate::sync::clean_ip_address(peer_addr);
+        let name = device_name.trim();
+        if !clean_ip.is_empty() && !name.is_empty() {
+            self.peer_names.insert(clean_ip, name.to_string());
+        }
+    }
+
+    /// Returns the persisted device name for a peer address or clean IP, if known.
+    pub fn name_for_peer(&self, peer_addr: &str) -> Option<String> {
+        let clean_ip = crate::sync::clean_ip_address(peer_addr);
+        if !clean_ip.is_empty() {
+            if let Some(name) = self.peer_names.get(&clean_ip) {
+                if !name.trim().is_empty() {
+                    return Some(name.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// Cross-references `peer_names` both forward (`IP -> name`) and reverse (`name -> IP`)
+    /// to purge every trace of a peer across `trusted_peers`, `peer_addresses`, `peer_pins`, and `peer_names`.
+    /// Returns the full list of removed normalized IP/name identifiers.
+    pub fn purge_peer(&mut self, identifiers: &[String]) -> Vec<String> {
+        let mut raw_tokens: Vec<String> = Vec::new();
+        let mut clean_tokens: Vec<String> = Vec::new();
+
+        fn push_token(
+            raw_tokens: &mut Vec<String>,
+            clean_tokens: &mut Vec<String>,
+            tok: &str,
+        ) {
+            let trimmed = tok.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            if !raw_tokens.iter().any(|t| t == trimmed) {
+                raw_tokens.push(trimmed.to_string());
+            }
+            let clean = crate::sync::clean_ip_address(trimmed);
+            if !clean.is_empty() && !clean_tokens.iter().any(|c| c == &clean) {
+                clean_tokens.push(clean);
+            }
+        }
+
+        for id in identifiers {
+            push_token(&mut raw_tokens, &mut clean_tokens, id);
+        }
+
+        // Expand aliases using persisted peer_names (IP -> name and name -> IP)
+        let snapshot_names: Vec<(String, String)> = self
+            .peer_names
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (ip, name) in snapshot_names {
+            let clean_ip = crate::sync::clean_ip_address(&ip);
+            let matches_ip = clean_tokens.iter().any(|c| c == &clean_ip || c == &ip);
+            let matches_name = raw_tokens.iter().any(|r| r == &name)
+                || clean_tokens.iter().any(|c| c == &name);
+            if matches_ip || matches_name {
+                push_token(&mut raw_tokens, &mut clean_tokens, &ip);
+                push_token(&mut raw_tokens, &mut clean_tokens, &name);
+            }
+        }
+
+        let matches_any = |candidate: &str| -> bool {
+            let trimmed = candidate.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            let clean = crate::sync::clean_ip_address(trimmed);
+            raw_tokens.iter().any(|r| r == trimmed)
+                || (!clean.is_empty() && clean_tokens.iter().any(|c| c == &clean))
+        };
+
+        self.trusted_peers.retain(|t| !matches_any(t));
+        self.peer_addresses.retain(|a| !matches_any(a));
+        self.peer_pins.retain(|k, _| !matches_any(k));
+        self.peer_names
+            .retain(|ip, name| !matches_any(ip) && !matches_any(name));
+
+        clean_tokens
+    }
     /// Returns the pairing PIN configured for a specific peer (by normalized IP or device name),
     /// falling back to the local `pairing_pin`.
     pub fn pin_for_peer(&self, peer_addr: &str, device_name: &str) -> String {

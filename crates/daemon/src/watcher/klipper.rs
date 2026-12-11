@@ -32,23 +32,6 @@ async fn connect_and_probe() -> std::result::Result<(zbus::Proxy<'static>, Strin
     Ok((proxy, initial))
 }
 
-/// Reads the current plain-text clipboard contents from KDE Klipper over D-Bus, if available.
-pub async fn read_klipper_clipboard() -> Option<String> {
-    let fut = async {
-        let (_proxy, content) = connect_and_probe().await.ok()?;
-        if content.is_empty() {
-            None
-        } else {
-            Some(content)
-        }
-    };
-
-    tokio::time::timeout(Duration::from_millis(1500), fut)
-        .await
-        .ok()
-        .flatten()
-}
-
 #[async_trait]
 impl ClipboardWatcher for KlipperWatcher {
     async fn run(&mut self, sender: Sender<RawClipboardEvent>) -> Result<()> {
@@ -109,7 +92,8 @@ impl ClipboardWatcher for KlipperWatcher {
             }
         };
 
-        let mut interval = tokio::time::interval(Duration::from_millis(1500));
+        let interval_ms = if signal_stream.is_some() { 5000 } else { 1500 };
+        let mut interval = tokio::time::interval(Duration::from_millis(interval_ms));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval.tick().await;
 

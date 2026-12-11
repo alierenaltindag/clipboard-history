@@ -16,6 +16,8 @@ use tracing::info;
 pub type ActionCallback = Rc<dyn Fn(&str)>;
 #[cfg(feature = "gtk")]
 pub type EntryCallback = Rc<dyn Fn(&ClipboardEntry)>;
+#[cfg(feature = "gtk")]
+pub type VoidCallback = Rc<dyn Fn()>;
 
 #[cfg(feature = "gtk")]
 #[derive(Default)]
@@ -24,6 +26,9 @@ pub struct TransformsOptions {
     pub on_pin: Option<ActionCallback>,
     pub on_del: Option<ActionCallback>,
     pub on_mark_diff: Option<EntryCallback>,
+    pub pointing_to: Option<gdk4::Rectangle>,
+    pub on_opened: Option<VoidCallback>,
+    pub on_closed: Option<VoidCallback>,
 }
 
 #[cfg(feature = "gtk")]
@@ -39,11 +44,18 @@ pub fn show_transforms_popover(
         on_pin,
         on_del,
         on_mark_diff,
+        pointing_to,
+        on_opened,
+        on_closed,
     } = options;
 
     let popover = Popover::new();
     popover.set_parent(parent);
     popover.set_autohide(true);
+    popover.set_has_arrow(true);
+    if let Some(ref rect) = pointing_to {
+        popover.set_pointing_to(Some(rect));
+    }
     popover.add_css_class("transforms-popover");
 
     let container = GtkBox::new(Orientation::Vertical, 6);
@@ -795,6 +807,21 @@ pub fn show_transforms_popover(
     }
 
     popover.set_child(Some(&container));
+    let pop_unparent = popover.clone();
+    popover.connect_closed(move |_| {
+        if let Some(ref cb) = on_closed {
+            cb();
+        }
+        let p = pop_unparent.clone();
+        glib::idle_add_local_once(move || {
+            if p.parent().is_some() {
+                p.unparent();
+            }
+        });
+    });
+    if let Some(ref cb) = on_opened {
+        cb();
+    }
     popover.popup();
 }
 

@@ -1,6 +1,7 @@
 mod app;
 mod diagnostics_dialog;
 mod diff_dialog;
+mod focus_dismiss;
 mod injector;
 mod list_row;
 mod pairing_dialog;
@@ -32,7 +33,7 @@ struct Cli {
     #[arg(long, help = "Start application silently in background")]
     hidden: bool,
 
-    #[arg(long, help = "Start application silently in background")]
+    #[arg(short = 'b', long, help = "Start application silently in background")]
     background: bool,
 }
 
@@ -45,8 +46,10 @@ fn main() {
         .with_env_filter(EnvFilter::from_default_env())
         .init();
 
-    // Initialize multi-threaded Tokio runtime for async tasks, IPC connections, and timers
+    // Constrained Tokio runtime to avoid spawning 16-32 threads on every --toggle launch
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_stack_size(1024 * 1024)
         .enable_all()
         .build()
         .expect("Failed to initialize Tokio runtime");

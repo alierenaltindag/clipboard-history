@@ -177,11 +177,16 @@ cp -f "${PROJECT_ROOT}/target/release/clipboard-history-daemon" "${BIN_DIR}/"
 cp -f "${PROJECT_ROOT}/target/release/clipboard-history-gui" "${BIN_DIR}/"
 chmod +x "${BIN_DIR}/clipboard-history"*
 
-# Ensure BIN_DIR is in PATH
+# Ensure BIN_DIR is exported to graphical user sessions (SDDM / Plasma / Hyprland / fish / zsh)
+ENV_D_DIR="${HOME}/.config/environment.d"
+mkdir -p "${ENV_D_DIR}"
+cat << 'EOF' > "${ENV_D_DIR}/clipboard-history.conf"
+PATH=$HOME/.local/bin:$PATH
+EOF
+
 if [[ ":$PATH:" != *":${BIN_DIR}:"* ]]; then
-    warn "${BIN_DIR} is not currently in your PATH. Consider adding:"
-    warn "  export PATH=\"\$HOME/.local/bin:\$PATH\""
-    warn "to your ~/.bashrc or ~/.zshrc."
+    warn "${BIN_DIR} is not currently in your shell PATH. Added to ${ENV_D_DIR}/clipboard-history.conf for graphical sessions."
+    warn "Consider also adding export PATH=\"\$HOME/.local/bin:\$PATH\" to your shell rc."
 fi
 
 # Ensure UFW rules are readable for Network Sync diagnostic verification if available
@@ -193,6 +198,9 @@ fi
 info "Installing desktop entry, AppStream metadata, and application icons..."
 cp -f "${PROJECT_ROOT}/packaging/desktop/clipboard-history.desktop" "${DESKTOP_DIR}/"
 cp -f "${PROJECT_ROOT}/packaging/desktop/clipboard-history.desktop" "${DESKTOP_DIR}/com.antigravity.ClipboardHistory.desktop"
+if ! grep -q "^NoDisplay=" "${DESKTOP_DIR}/com.antigravity.ClipboardHistory.desktop"; then
+    echo "NoDisplay=true" >> "${DESKTOP_DIR}/com.antigravity.ClipboardHistory.desktop"
+fi
 cp -f "${PROJECT_ROOT}/packaging/desktop/clipboard-history.metainfo.xml" "${METAINFO_DIR}/"
 cp -f "${PROJECT_ROOT}/packaging/desktop/icons/clipboard-history.svg" "${ICON_DIR}/"
 cp -f "${PROJECT_ROOT}/packaging/desktop/icons/clipboard-history.svg" "${ICON_DIR}/com.antigravity.ClipboardHistory.svg"
@@ -226,9 +234,9 @@ cp -f "${PROJECT_ROOT}/packaging/systemd/clipboard-history.service" "${SYSTEMD_U
 cp -f "${PROJECT_ROOT}/packaging/desktop/clipboard-history-autostart.desktop" "${AUTOSTART_DIR}/"
 
 if command -v systemctl >/dev/null 2>&1 && systemctl --user list-units >/dev/null 2>&1; then
-    systemctl --user import-environment WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_RUNTIME_DIR 2>/dev/null || true
+    systemctl --user import-environment WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_RUNTIME_DIR HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK KDE_SESSION_VERSION XDG_SESSION_DESKTOP XAUTHORITY DBUS_SESSION_BUS_ADDRESS YDOTOOL_SOCKET 2>/dev/null || true
     if command -v dbus-update-activation-environment >/dev/null 2>&1; then
-        dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_RUNTIME_DIR 2>/dev/null || true
+        dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_RUNTIME_DIR HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK KDE_SESSION_VERSION XDG_SESSION_DESKTOP XAUTHORITY DBUS_SESSION_BUS_ADDRESS YDOTOOL_SOCKET 2>/dev/null || true
     fi
     systemctl --user daemon-reload
     systemctl --user reset-failed clipboard-history.service 2>/dev/null || true
@@ -239,16 +247,16 @@ else
     info "Non-systemd or container session detected; XDG desktop autostart is active."
 fi
 
-# Terminate any running GUI instance so newly installed GUI is loaded
-killall -9 clipboard-history-gui 2>/dev/null || true
+# Terminate any running GUI instance gracefully so newly installed GUI is loaded
+pkill -x clipboard-history-gui 2>/dev/null || true
 
-# 9. Auto-configure Global Hotkey (Super+C) for GNOME
+# 9. Auto-configure Global Hotkey (Super+C) for GNOME (strictly when running GNOME)
 GSETTINGS_BIN="/usr/bin/gsettings"
 if [[ ! -x "${GSETTINGS_BIN}" ]]; then
     GSETTINGS_BIN="$(command -v gsettings 2>/dev/null || true)"
 fi
 
-if [[ -n "${GSETTINGS_BIN}" ]] && ( [[ "${XDG_CURRENT_DESKTOP:-}" =~ [Gg][Nn][Oo][Mm][Ee] ]] || [[ "${DESKTOP_SESSION:-}" =~ [Gg][Nn][Oo][Mm][Ee] ]] || [[ "${GDMSESSION:-}" =~ [Gg][Nn][Oo][Mm][Ee] ]] || command -v gnome-shell >/dev/null 2>&1 ); then
+if [[ -n "${GSETTINGS_BIN}" ]] && ( [[ "${XDG_CURRENT_DESKTOP:-}" =~ [Gg][Nn][Oo][Mm][Ee] ]] || [[ "${DESKTOP_SESSION:-}" =~ [Gg][Nn][Oo][Mm][Ee] ]] || [[ "${GDMSESSION:-}" =~ [Gg][Nn][Oo][Mm][Ee] ]] ); then
     info "Configuring Super+C shortcut in GNOME Settings..."
     SCHEMA="org.gnome.settings-daemon.plugins.media-keys"
 
@@ -323,19 +331,28 @@ HYPR_CONF="${HOME}/.config/hypr/hyprland.conf"
 if [[ -f "${HYPR_CONF}" ]] || [[ "${XDG_CURRENT_DESKTOP:-}" == *"Hyprland"* ]] || command -v hyprctl >/dev/null 2>&1; then
     info "Hyprland compositor detected. Ensuring window rules, autostart, and keybinding in Hyprland config..."
     if [[ -f "${HYPR_CONF}" ]]; then
+        HAS_KILLACTIVE_CONFLICT=0
+        if grep -Eq '^[[:space:]]*bind[[:space:]]*=.*(SUPER|\$mainMod)[[:space:]]*,[[:space:]]*C[[:space:]]*,[[:space:]]*killactive' "${HYPR_CONF}"; then
+            HAS_KILLACTIVE_CONFLICT=1
+            info "Detected existing Hyprland Super+C killactive bind; adding unbind rules to prevent closing active windows on Super+C."
+        fi
         if ! grep -q "clipboard-history" "${HYPR_CONF}"; then
-            cat << 'EOF' >> "${HYPR_CONF}"
-
-# -----------------------------------------------------------------------------
-# Clipboard History (Super+C)
-# -----------------------------------------------------------------------------
-windowrulev2 = float, class:^(clipboard-history-gui)$
-windowrulev2 = center, class:^(clipboard-history-gui)$
-windowrulev2 = float, class:^(com.antigravity.ClipboardHistory)$
-windowrulev2 = center, class:^(com.antigravity.ClipboardHistory)$
-bind = SUPER, C, exec, clipboard-history toggle
-exec-once = clipboard-history-daemon
-EOF
+            {
+                echo ""
+                echo "# -----------------------------------------------------------------------------"
+                echo "# Clipboard History (Super+C)"
+                echo "# -----------------------------------------------------------------------------"
+                echo 'windowrulev2 = float, class:^(clipboard-history-gui)$'
+                echo 'windowrulev2 = center, class:^(clipboard-history-gui)$'
+                echo 'windowrulev2 = float, class:^(com.antigravity.ClipboardHistory)$'
+                echo 'windowrulev2 = center, class:^(com.antigravity.ClipboardHistory)$'
+                if [[ "${HAS_KILLACTIVE_CONFLICT}" -eq 1 ]]; then
+                    echo 'unbind = $mainMod, C'
+                    echo 'unbind = SUPER, C'
+                fi
+                echo 'bind = SUPER, C, exec, clipboard-history toggle'
+                echo 'exec-once = clipboard-history-daemon'
+            } >> "${HYPR_CONF}"
             success "Hyprland shortcut (Super+C), floating rules, and exec-once added to ${HYPR_CONF}!"
         else
             if ! grep -q "class:\^(clipboard-history-gui)\$" "${HYPR_CONF}"; then
@@ -345,6 +362,9 @@ EOF
             if ! grep -q "class:\^(com.antigravity.ClipboardHistory)\$" "${HYPR_CONF}"; then
                 echo "windowrulev2 = float, class:^(com.antigravity.ClipboardHistory)$" >> "${HYPR_CONF}"
                 echo "windowrulev2 = center, class:^(com.antigravity.ClipboardHistory)$" >> "${HYPR_CONF}"
+            fi
+            if [[ "${HAS_KILLACTIVE_CONFLICT}" -eq 1 ]] && ! grep -Eq '^[[:space:]]*unbind[[:space:]]*=.*(SUPER|\$mainMod),[[:space:]]*C' "${HYPR_CONF}"; then
+                sed -i '/bind = SUPER, C, exec, clipboard-history toggle/i unbind = $mainMod, C\nunbind = SUPER, C' "${HYPR_CONF}" 2>/dev/null || true
             fi
             if ! grep -q "clipboard-history-daemon" "${HYPR_CONF}"; then
                 echo "exec-once = clipboard-history-daemon" >> "${HYPR_CONF}"
@@ -357,21 +377,42 @@ EOF
     fi
 fi
 
+# KDE Plasma 6 guidance
+if [[ "${XDG_CURRENT_DESKTOP:-}" =~ [Kk][Dd][Ee]|[Pp][Ll][Aa][Ss][Mm][Aa] ]] || [[ "${DESKTOP_SESSION:-}" =~ [Pp][Ll][Aa][Ss][Mm][Aa] ]]; then
+    info "KDE Plasma detected: bind Super+C (or Meta+V) to '${BIN_DIR}/clipboard-history toggle' in System Settings -> Keyboard -> Shortcuts -> Add Command."
+fi
+
 # B. Sway
 SWAY_CONF="${HOME}/.config/sway/config"
 if [[ -f "${SWAY_CONF}" ]] || [[ "${XDG_CURRENT_DESKTOP:-}" == *"sway"* ]]; then
-    if [[ -f "${SWAY_CONF}" ]] && ! grep -q "clipboard-history-daemon" "${SWAY_CONF}"; then
-        echo -e "\n# Autostart Clipboard History Daemon\nexec clipboard-history-daemon" >> "${SWAY_CONF}"
-        success "Sway autostart (exec) added to ${SWAY_CONF}."
+    if [[ -f "${SWAY_CONF}" ]]; then
+        if ! grep -q 'app_id="com.antigravity.ClipboardHistory"' "${SWAY_CONF}"; then
+            echo 'for_window [app_id="com.antigravity.ClipboardHistory"] floating enable' >> "${SWAY_CONF}"
+        fi
+        if ! grep -q 'app_id="clipboard-history-gui"' "${SWAY_CONF}"; then
+            echo 'for_window [app_id="clipboard-history-gui"] floating enable' >> "${SWAY_CONF}"
+        fi
+        if ! grep -q "clipboard-history-daemon" "${SWAY_CONF}"; then
+            echo -e "\n# Autostart Clipboard History Daemon\nexec clipboard-history-daemon" >> "${SWAY_CONF}"
+            success "Sway floating rules and autostart (exec) added to ${SWAY_CONF}."
+        fi
     fi
 fi
 
 # C. i3
 I3_CONF="${HOME}/.config/i3/config"
 if [[ -f "${I3_CONF}" ]] || [[ "${XDG_CURRENT_DESKTOP:-}" == *"i3"* ]]; then
-    if [[ -f "${I3_CONF}" ]] && ! grep -q "clipboard-history-daemon" "${I3_CONF}"; then
-        echo -e "\n# Autostart Clipboard History Daemon\nexec --no-startup-id clipboard-history-daemon" >> "${I3_CONF}"
-        success "i3 autostart (exec --no-startup-id) added to ${I3_CONF}."
+    if [[ -f "${I3_CONF}" ]]; then
+        if ! grep -q 'class="com.antigravity.ClipboardHistory"' "${I3_CONF}"; then
+            echo 'for_window [class="com.antigravity.ClipboardHistory"] floating enable' >> "${I3_CONF}"
+        fi
+        if ! grep -q 'class="clipboard-history-gui"' "${I3_CONF}"; then
+            echo 'for_window [class="clipboard-history-gui"] floating enable' >> "${I3_CONF}"
+        fi
+        if ! grep -q "clipboard-history-daemon" "${I3_CONF}"; then
+            echo -e "\n# Autostart Clipboard History Daemon\nexec --no-startup-id clipboard-history-daemon" >> "${I3_CONF}"
+            success "i3 floating rules and autostart (exec --no-startup-id) added to ${I3_CONF}."
+        fi
     fi
 fi
 

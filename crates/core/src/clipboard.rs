@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -18,6 +18,47 @@ const SYSTEMD_ENV_VARS: &[&str] = &[
     "SWAYSOCK",
     "KDE_SESSION_VERSION",
 ];
+
+static RESOLVED_DISPLAY_ENV: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
+
+fn resolved_env_map() -> &'static RwLock<HashMap<String, String>> {
+    RESOLVED_DISPLAY_ENV.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn store_resolved_env(key: &str, val: &str, mutate_process_env: bool) {
+    if let Ok(mut guard) = resolved_env_map().write() {
+        guard.insert(key.to_string(), val.to_string());
+    }
+    if mutate_process_env {
+        std::env::set_var(key, val);
+    }
+}
+
+/// Returns the resolved environment variable, checking `std::env::var` first and falling
+/// back to thread-safe `RESOLVED_DISPLAY_ENV` discovery.
+pub fn resolved_env_var(key: &str) -> Option<String> {
+    if let Ok(val) = std::env::var(key) {
+        if !val.trim().is_empty() {
+            return Some(val);
+        }
+    }
+    if let Ok(guard) = resolved_env_map().read() {
+        if let Some(val) = guard.get(key) {
+            if !val.trim().is_empty() {
+                return Some(val.clone());
+            }
+        }
+    }
+    None
+}
+
+/// Returns a snapshot of discovered display environment variables for passing to subprocesses via `Command::envs`.
+pub fn resolved_display_env() -> HashMap<String, String> {
+    resolved_env_map()
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
 
 fn is_wayland_socket_active(runtime_dir: Option<&Path>, name: &str) -> bool {
     let trimmed = name.trim();
@@ -71,12 +112,9 @@ fn is_x11_socket_active(x11_dir: &Path, display: &str) -> bool {
     }
 }
 
-fn resolve_runtime_dir() -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
-        let trimmed = dir.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
+fn resolve_runtime_dir(mutate_process_env: bool) -> Option<PathBuf> {
+    if let Some(dir) = resolved_env_var("XDG_RUNTIME_DIR") {
+        return Some(PathBuf::from(dir.trim()));
     }
 
     #[cfg(unix)]
@@ -84,7 +122,9 @@ fn resolve_runtime_dir() -> Option<PathBuf> {
         let uid = unsafe { libc::getuid() };
         let fallback = PathBuf::from(format!("/run/user/{}", uid));
         if fallback.is_dir() {
-            std::env::set_var("XDG_RUNTIME_DIR", &fallback);
+            if let Some(s) = fallback.to_str() {
+                store_resolved_env("XDG_RUNTIME_DIR", s, mutate_process_env);
+            }
             return Some(fallback);
         }
     }
@@ -113,7 +153,7 @@ fn read_systemd_user_environment() -> HashMap<String, String> {
     };
 
     let mut stdout_pipe = child.stdout.take();
-    let deadline = std::time::Instant::now() + Duration::from_millis(800);
+    let deadline = std::time::Instant::now() + Duration::from_millis(200);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -130,7 +170,7 @@ fn read_systemd_user_environment() -> HashMap<String, String> {
                     debug!("systemctl --user show-environment timed out");
                     return env_map;
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(Duration::from_millis(5));
             }
             Err(e) => {
                 debug!("Error polling systemctl --user show-environment: {}", e);
@@ -202,7 +242,7 @@ fn find_active_x11_display(x11_dir: &Path) -> Option<String> {
     })
 }
 
-fn ensure_display_environment_inner(force: bool) {
+fn ensure_display_environment_inner(force: bool, mutate_process_env: bool) {
     static PROBE_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
     static LAST_PROBE_MS: AtomicU64 = AtomicU64::new(0);
 
@@ -211,14 +251,18 @@ fn ensure_display_environment_inner(force: bool) {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
 
-    let runtime_dir = resolve_runtime_dir();
+    if force {
+        if let Ok(mut guard) = resolved_env_map().write() {
+            guard.clear();
+        }
+    }
+
+    let runtime_dir = resolve_runtime_dir(mutate_process_env);
     let x11_dir = Path::new("/tmp/.X11-unix");
 
-    let mut wayland_valid = std::env::var("WAYLAND_DISPLAY")
-        .ok()
+    let mut wayland_valid = resolved_env_var("WAYLAND_DISPLAY")
         .is_some_and(|disp| is_wayland_socket_active(runtime_dir.as_deref(), &disp));
-    let mut x11_valid = std::env::var("DISPLAY")
-        .ok()
+    let mut x11_valid = resolved_env_var("DISPLAY")
         .is_some_and(|disp| is_x11_socket_active(x11_dir, &disp));
 
     let now_ms = SystemTime::now()
@@ -226,7 +270,7 @@ fn ensure_display_environment_inner(force: bool) {
         .unwrap_or_default()
         .as_millis() as u64;
 
-    if !force && wayland_valid && x11_valid {
+    if !force && (wayland_valid || x11_valid) {
         let last = LAST_PROBE_MS.load(Ordering::Relaxed);
         if now_ms.saturating_sub(last) < 15_000 {
             return;
@@ -234,14 +278,24 @@ fn ensure_display_environment_inner(force: bool) {
     }
     LAST_PROBE_MS.store(now_ms, Ordering::Relaxed);
 
-    if force || !wayland_valid || !x11_valid {
+    let desktop_missing = resolved_env_var("XDG_CURRENT_DESKTOP").is_none();
+    let has_user_systemd_bus = runtime_dir
+        .as_deref()
+        .is_some_and(|dir| dir.join("systemd").exists() || dir.join("bus").exists());
+
+    let need_systemd_import = has_user_systemd_bus
+        && (!wayland_valid || !x11_valid || (force && desktop_missing));
+
+    // Query systemd user environment FIRST so multi-socket CachyOS/SDDM sessions
+    // (e.g., greeter wayland-0 vs active user wayland-1) honor the compositor's socket.
+    if need_systemd_import {
         let systemd_env = read_systemd_user_environment();
         if !systemd_env.is_empty() {
             if let Some(wd) = systemd_env.get("WAYLAND_DISPLAY") {
                 let candidate_ok =
                     runtime_dir.is_none() || is_wayland_socket_active(runtime_dir.as_deref(), wd);
                 if (!wayland_valid || force) && candidate_ok {
-                    std::env::set_var("WAYLAND_DISPLAY", wd);
+                    store_resolved_env("WAYLAND_DISPLAY", wd, mutate_process_env);
                     wayland_valid = is_wayland_socket_active(runtime_dir.as_deref(), wd);
                 }
             }
@@ -249,17 +303,16 @@ fn ensure_display_environment_inner(force: bool) {
             if let Some(disp) = systemd_env.get("DISPLAY") {
                 let candidate_ok = !x11_dir.exists() || is_x11_socket_active(x11_dir, disp);
                 if (!x11_valid || force) && candidate_ok {
-                    std::env::set_var("DISPLAY", disp);
+                    store_resolved_env("DISPLAY", disp, mutate_process_env);
                     x11_valid = is_x11_socket_active(x11_dir, disp);
                 }
             }
 
             if let Some(sway) = systemd_env.get("SWAYSOCK") {
-                let cur_valid = std::env::var("SWAYSOCK")
-                    .ok()
-                    .is_some_and(|v| !v.trim().is_empty() && Path::new(&v).exists());
+                let cur_valid =
+                    resolved_env_var("SWAYSOCK").is_some_and(|v| Path::new(&v).exists());
                 if (!cur_valid || force) && Path::new(sway).exists() {
-                    std::env::set_var("SWAYSOCK", sway);
+                    store_resolved_env("SWAYSOCK", sway, mutate_process_env);
                 }
             }
 
@@ -271,57 +324,59 @@ fn ensure_display_environment_inner(force: bool) {
                 "KDE_SESSION_VERSION",
             ] {
                 if let Some(val) = systemd_env.get(key) {
-                    let cur_missing = std::env::var(key)
-                        .map(|v| v.trim().is_empty())
-                        .unwrap_or(true);
+                    let cur_missing = resolved_env_var(key).is_none();
                     if cur_missing || force {
-                        std::env::set_var(key, val);
+                        store_resolved_env(key, val, mutate_process_env);
                     }
                 }
             }
         }
     }
 
-    let found_wayland = if !wayland_valid {
-        runtime_dir.as_deref().and_then(find_active_wayland_socket)
-    } else {
-        None
-    };
-    if let Some(sock_name) = found_wayland {
-        std::env::set_var("WAYLAND_DISPLAY", &sock_name);
-        let session_missing = std::env::var("XDG_SESSION_TYPE")
-            .map(|v| v.trim().is_empty())
-            .unwrap_or(true);
-        if session_missing {
-            std::env::set_var("XDG_SESSION_TYPE", "wayland");
+    // Fallback: probe live local sockets only if systemd did not provide an active one
+    if !wayland_valid {
+        if let Some(sock_name) = runtime_dir.as_deref().and_then(find_active_wayland_socket) {
+            store_resolved_env("WAYLAND_DISPLAY", &sock_name, mutate_process_env);
+            wayland_valid = true;
+            if resolved_env_var("XDG_SESSION_TYPE").is_none() {
+                store_resolved_env("XDG_SESSION_TYPE", "wayland", mutate_process_env);
+            }
         }
     }
 
-    let found_x11 = if !x11_valid && x11_dir.exists() {
-        find_active_x11_display(x11_dir)
-    } else {
-        None
-    };
-    if let Some(disp) = found_x11 {
-        std::env::set_var("DISPLAY", disp);
+    if !x11_valid && x11_dir.exists() {
+        if let Some(disp) = find_active_x11_display(x11_dir) {
+            store_resolved_env("DISPLAY", &disp, mutate_process_env);
+            x11_valid = true;
+        }
     }
+
+    let _ = (wayland_valid, x11_valid);
 }
 
 /// Discovers and sets missing or stale WAYLAND_DISPLAY and DISPLAY environment variables
-/// (e.g., when running under systemd user units or minimal environments).
+/// (single-threaded / startup use: safe to mutate process environment).
 pub fn ensure_display_environment() {
-    ensure_display_environment_inner(false);
+    ensure_display_environment_inner(false, true);
 }
 
 /// Forces an immediate re-probe of live display environment variables and sockets,
-/// bypassing the 15-second throttle.
+/// bypassing the 15-second throttle (single-threaded / startup & test use).
 pub fn ensure_display_environment_force() {
-    ensure_display_environment_inner(true);
+    ensure_display_environment_inner(true, true);
+}
+
+/// Thread-safe async display environment discovery for multi-threaded Tokio/UI workers.
+/// Updates `resolved_display_env()` without calling `std::env::set_var`.
+pub async fn ensure_display_environment_async(force: bool) {
+    let _ =
+        tokio::task::spawn_blocking(move || ensure_display_environment_inner(force, false)).await;
 }
 
 async fn run_clipboard_setter(program: &str, args: &[&str], data: &[u8]) -> bool {
     let mut cmd = Command::new(program);
     cmd.args(args)
+        .envs(resolved_display_env())
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -365,10 +420,10 @@ async fn run_clipboard_setter(program: &str, args: &[&str], data: &[u8]) -> bool
 
 /// Copies text to the OS display server clipboard (Wayland wl-copy or X11 xclip/xsel).
 pub async fn copy_to_system_clipboard(text: &str) {
-    ensure_display_environment();
+    ensure_display_environment_async(false).await;
 
-    let has_wayland = std::env::var("WAYLAND_DISPLAY").is_ok()
-        || std::env::var("XDG_SESSION_TYPE")
+    let has_wayland = resolved_env_var("WAYLAND_DISPLAY").is_some()
+        || resolved_env_var("XDG_SESSION_TYPE")
             .unwrap_or_default()
             .eq_ignore_ascii_case("wayland");
 
@@ -395,11 +450,11 @@ pub async fn copy_to_system_clipboard(text: &str) {
 
 /// Copies image bytes to the OS display server clipboard (Wayland wl-copy or X11 xclip).
 pub async fn copy_image_to_system_clipboard(image_bytes: &[u8], mime_type: Option<&str>) {
-    ensure_display_environment();
+    ensure_display_environment_async(false).await;
     let mime = mime_type.unwrap_or("image/png");
 
-    let has_wayland = std::env::var("WAYLAND_DISPLAY").is_ok()
-        || std::env::var("XDG_SESSION_TYPE")
+    let has_wayland = resolved_env_var("WAYLAND_DISPLAY").is_some()
+        || resolved_env_var("XDG_SESSION_TYPE")
             .unwrap_or_default()
             .eq_ignore_ascii_case("wayland");
 

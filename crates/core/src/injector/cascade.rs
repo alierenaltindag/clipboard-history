@@ -33,7 +33,9 @@ impl InjectorCascade {
     }
 
     pub fn detect_terminal_focus(&self) -> bool {
-        let detector = WindowFocusDetector::new();
+        static SHARED_DETECTOR: std::sync::OnceLock<WindowFocusDetector> =
+            std::sync::OnceLock::new();
+        let detector = SHARED_DETECTOR.get_or_init(WindowFocusDetector::new);
         if let Some((title, class)) = detector.get_active_window_info() {
             let is_term = WindowFocusDetector::is_terminal_window(&title, &class);
             info!(
@@ -47,7 +49,29 @@ impl InjectorCascade {
     }
 
     pub async fn execute_paste(&self) -> (&'static str, bool) {
-        let is_terminal = self.detect_terminal_focus();
+        let is_terminal = match tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            tokio::task::spawn_blocking(|| {
+                static SHARED_DETECTOR: std::sync::OnceLock<WindowFocusDetector> =
+                    std::sync::OnceLock::new();
+                let detector = SHARED_DETECTOR.get_or_init(WindowFocusDetector::new);
+                if let Some((title, class)) = detector.get_active_window_info() {
+                    let is_term = WindowFocusDetector::is_terminal_window(&title, &class);
+                    info!(
+                        "Active window check: title='{}', class='{}', is_terminal={}",
+                        title, class, is_term
+                    );
+                    is_term
+                } else {
+                    false
+                }
+            }),
+        )
+        .await
+        {
+            Ok(Ok(val)) => val,
+            _ => false,
+        };
         self.execute_paste_context(is_terminal).await
     }
 

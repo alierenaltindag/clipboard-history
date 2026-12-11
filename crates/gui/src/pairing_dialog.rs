@@ -23,18 +23,17 @@ impl PairingDialog {
         req: PendingPairingInfo,
         active_set: Rc<RefCell<HashSet<String>>>,
     ) -> Window {
-        let builder = Window::builder()
+        let mut builder = Window::builder()
             .title("Clipboard Pairing Request")
-            .modal(true)
             .default_width(460)
             .default_height(260)
             .resizable(false);
 
-        let dialog = if let Some(p) = parent {
-            builder.transient_for(p).build()
-        } else {
-            builder.build()
-        };
+        if let Some(p) = parent.filter(|p| p.is_visible()) {
+            builder = builder.modal(true).transient_for(p);
+        }
+
+        let dialog = builder.build();
 
         let root = GtkBox::new(Orientation::Vertical, 14);
         root.set_margin_start(20);
@@ -97,39 +96,45 @@ impl PairingDialog {
         let set_dec = Rc::clone(&active_set);
         let d_acc = dialog.clone();
         let d_dec = dialog.clone();
+        let acc_btn_for_dec = accept_btn.clone();
+        let dec_btn_for_acc = decline_btn.clone();
 
         accept_btn.connect_clicked(move |btn| {
             btn.set_sensitive(false);
-            set_acc.borrow_mut().remove(&r_id_acc);
+            dec_btn_for_acc.set_sensitive(false);
             let req_id = r_id_acc.clone();
             let d = d_acc.clone();
+            let set_rm = Rc::clone(&set_acc);
             glib::MainContext::default().spawn_local(async move {
                 if let Ok(client) = IpcClient::connect().await {
                     let _ = client
                         .send(&IpcRequest::RespondPairingRequest {
-                            request_id: req_id,
+                            request_id: req_id.clone(),
                             accept: true,
                         })
                         .await;
                 }
+                set_rm.borrow_mut().remove(&req_id);
                 d.close();
             });
         });
 
         decline_btn.connect_clicked(move |btn| {
             btn.set_sensitive(false);
-            set_dec.borrow_mut().remove(&r_id_dec);
+            acc_btn_for_dec.set_sensitive(false);
             let req_id = r_id_dec.clone();
             let d = d_dec.clone();
+            let set_rm = Rc::clone(&set_dec);
             glib::MainContext::default().spawn_local(async move {
                 if let Ok(client) = IpcClient::connect().await {
                     let _ = client
                         .send(&IpcRequest::RespondPairingRequest {
-                            request_id: req_id,
+                            request_id: req_id.clone(),
                             accept: false,
                         })
                         .await;
                 }
+                set_rm.borrow_mut().remove(&req_id);
                 d.close();
             });
         });

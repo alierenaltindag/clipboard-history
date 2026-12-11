@@ -5,8 +5,8 @@ use clipboard_history_core::domain::ClipboardEntry;
 use clipboard_history_core::security::{CryptoEngine, PasswordManagerGuard};
 use clipboard_history_core::storage::SqliteRepository;
 use clipboard_history_core::sync::{
-    build_candidate_sync_addrs, clean_ip_address, read_sync_message_with_pins, send_sync_message,
-    SyncMessage,
+    build_candidate_sync_addrs, clean_ip_address, is_public_pairing_pin, is_virtual_interface,
+    read_sync_message_with_pins, send_sync_message, SyncMessage,
 };
 use std::collections::HashMap;
 use tokio::io::duplex;
@@ -284,4 +284,125 @@ fn regression_batch_insert_or_update_prevents_encrypted_dek_mismatch() {
         .expect("decrypt returned entry with stored DEK");
     assert_eq!(returned.text_content.as_deref(), Some(plaintext));
     assert_eq!(returned.preview, plaintext);
+}
+
+#[test]
+fn regression_sync_config_purge_peer_forward_and_reverse() {
+    let mut cfg = SyncConfig {
+        trusted_peers: vec![
+            "192.168.1.50".to_string(),
+            "cachyos-laptop".to_string(),
+            "192.168.1.60".to_string(),
+            "fedora-box".to_string(),
+        ],
+        peer_addresses: vec![
+            "192.168.1.50:54123".to_string(),
+            "192.168.1.60:54123".to_string(),
+        ],
+        ..Default::default()
+    };
+    cfg.peer_pins
+        .insert("192.168.1.50".to_string(), "112233".to_string());
+    cfg.peer_pins
+        .insert("cachyos-laptop".to_string(), "112233".to_string());
+    cfg.peer_pins
+        .insert("192.168.1.60".to_string(), "445566".to_string());
+    cfg.set_peer_name("192.168.1.50:54123", "cachyos-laptop");
+    cfg.set_peer_name("192.168.1.60:54123", "fedora-box");
+
+    // Forward purge by IP must remove both IP and persisted device_name without harming fedora-box
+    let removed = cfg.purge_peer(&["192.168.1.50".to_string()]);
+    assert!(removed.contains(&"192.168.1.50".to_string()));
+    assert!(!cfg.trusted_peers.iter().any(|p| p == "192.168.1.50"));
+    assert!(!cfg.trusted_peers.iter().any(|p| p == "cachyos-laptop"));
+    assert!(cfg.peer_addresses.iter().all(|a| !a.contains("192.168.1.50")));
+    assert!(!cfg.peer_pins.contains_key("192.168.1.50"));
+    assert!(!cfg.peer_pins.contains_key("cachyos-laptop"));
+    assert!(cfg.name_for_peer("192.168.1.50").is_none());
+
+    assert!(cfg.is_peer_trusted("192.168.1.60:54123", "fedora-box"));
+    assert_eq!(cfg.name_for_peer("192.168.1.60").as_deref(), Some("fedora-box"));
+
+    // Reverse purge by device_name must resolve and remove IP, peer_addresses, peer_pins, peer_names
+    cfg.purge_peer(&["fedora-box".to_string()]);
+    assert!(cfg.trusted_peers.is_empty());
+    assert!(cfg.peer_addresses.is_empty());
+    assert!(cfg.peer_pins.is_empty());
+    assert!(cfg.peer_names.is_empty());
+}
+
+#[test]
+fn regression_pairing_messages_backwards_compat_serde() {
+    // Legacy JSON without listen_port / pairing_pin must deserialize cleanly
+    let legacy_req_json =
+        r#"{"PairingRequest":{"origin_device":"ubuntu","pairing_pin":"123456","request_id":"r1"}}"#;
+    let legacy_req: SyncMessage =
+        serde_json::from_str(legacy_req_json).expect("parse legacy PairingRequest");
+    match legacy_req {
+        SyncMessage::PairingRequest {
+            origin_device,
+            listen_port,
+            ..
+        } => {
+            assert_eq!(origin_device, "ubuntu");
+            assert_eq!(listen_port, None);
+        }
+        other => panic!("unexpected variant: {:?}", other),
+    }
+
+    let legacy_resp_json = r#"{"PairingResponse":{"request_id":"r1","accepted":true,"device_name":"cachyos","message":"ok"}}"#;
+    let legacy_resp: SyncMessage =
+        serde_json::from_str(legacy_resp_json).expect("parse legacy PairingResponse");
+    match legacy_resp {
+        SyncMessage::PairingResponse {
+            accepted,
+            pairing_pin,
+            listen_port,
+            ..
+        } => {
+            assert!(accepted);
+            assert_eq!(pairing_pin, None);
+            assert_eq!(listen_port, None);
+        }
+        other => panic!("unexpected variant: {:?}", other),
+    }
+
+    // Modern JSON round-trips optional listen_port and pairing_pin
+    let modern_resp = SyncMessage::PairingResponse {
+        request_id: "r2".to_string(),
+        accepted: true,
+        device_name: "cachyos".to_string(),
+        message: "ok".to_string(),
+        pairing_pin: Some("654321".to_string()),
+        listen_port: Some(54123),
+    };
+    let roundtrip: SyncMessage =
+        serde_json::from_str(&serde_json::to_string(&modern_resp).unwrap()).unwrap();
+    match roundtrip {
+        SyncMessage::PairingResponse {
+            pairing_pin,
+            listen_port,
+            ..
+        } => {
+            assert_eq!(pairing_pin.as_deref(), Some("654321"));
+            assert_eq!(listen_port, Some(54123));
+        }
+        other => panic!("unexpected variant: {:?}", other),
+    }
+}
+
+#[test]
+fn regression_public_pin_and_virtual_interface_filters() {
+    assert!(is_public_pairing_pin("CH_PAIRING_V1"));
+    assert!(is_public_pairing_pin(""));
+    assert!(is_public_pairing_pin("   "));
+    assert!(!is_public_pairing_pin("123456"));
+    assert!(!is_public_pairing_pin("654321"));
+
+    for virt in ["docker0", "br-1a2b3c", "virbr0", "tailscale0", "wg0", "tun0"] {
+        assert!(is_virtual_interface(virt), "{} should be virtual", virt);
+    }
+    for phys in ["wlan0", "enp3s0", "eth0", "wlp2s0"] {
+        assert!(!is_virtual_interface(phys), "{} should not be virtual", phys);
+    }
 }

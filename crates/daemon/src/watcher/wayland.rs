@@ -1,6 +1,5 @@
 use crate::watcher::traits::{ClipboardWatcher, RawClipboardEvent, SelectionTarget};
 use async_trait::async_trait;
-use clipboard_history_core::blob::BlobStore;
 use clipboard_history_core::error::{CoreError, Result};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -16,6 +15,7 @@ const WATCH_SCRIPT: &str = r#"if [ "$CLIPBOARD_STATE" = "sensitive" ]; then echo
 
 pub struct WaylandWatcher {
     capture_primary: bool,
+    fallback_notify: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl Default for WaylandWatcher {
@@ -26,7 +26,20 @@ impl Default for WaylandWatcher {
 
 impl WaylandWatcher {
     pub fn new(capture_primary: bool) -> Self {
-        Self { capture_primary }
+        Self {
+            capture_primary,
+            fallback_notify: None,
+        }
+    }
+
+    pub fn with_fallback_notify(
+        capture_primary: bool,
+        fallback_notify: Arc<tokio::sync::Notify>,
+    ) -> Self {
+        Self {
+            capture_primary,
+            fallback_notify: Some(fallback_notify),
+        }
     }
 
     pub(crate) fn select_preferred_text_mime(mime_types: &[String]) -> Option<&str> {
@@ -80,7 +93,10 @@ impl WaylandWatcher {
 
     async fn run_wl_paste(args: &[&str]) -> Option<Vec<u8>> {
         let mut cmd = Command::new("wl-paste");
-        cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
+        cmd.args(args)
+            .envs(clipboard_history_core::clipboard::resolved_display_env())
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
 
         match tokio::time::timeout(Duration::from_millis(2500), cmd.output()).await {
             Ok(Ok(output)) if output.status.success() => Some(output.stdout),
@@ -149,17 +165,13 @@ impl WaylandWatcher {
             }
         }
 
-        // 2. Fetch text/html if advertised
-        if mime_types
-            .iter()
-            .any(|m| m.eq_ignore_ascii_case("text/html"))
+        // 2. Fetch text/html if advertised (skip for primary selection to avoid extra subprocesses on mouse drag)
+        if !is_primary
+            && mime_types
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case("text/html"))
         {
-            let mut args = if is_primary {
-                vec!["--primary"]
-            } else {
-                vec![]
-            };
-            args.extend_from_slice(&["--type", "text/html"]);
+            let args = vec!["--type", "text/html"];
             if let Some(bytes) = Self::run_wl_paste(&args).await {
                 let s = String::from_utf8_lossy(&bytes).to_string();
                 if !s.is_empty() {
@@ -247,77 +259,11 @@ impl WaylandWatcher {
         })
     }
 
-    fn event_hash(event: &RawClipboardEvent) -> Option<String> {
-        event
-            .text
-            .as_ref()
-            .map(|text| BlobStore::compute_hash(text.as_bytes()))
-            .or_else(|| {
-                event
-                    .image_data
-                    .as_ref()
-                    .map(|img| BlobStore::compute_hash(img))
-            })
-    }
-
-    async fn fetch_poll_event(selection: SelectionTarget) -> (Option<RawClipboardEvent>, bool) {
-        if let Some(event) = Self::fetch_clipboard_content(selection).await {
-            return (Some(event), true);
-        }
-
-        if selection == SelectionTarget::Clipboard {
-            if let Some(text) = crate::watcher::klipper::read_klipper_clipboard().await {
-                let event = RawClipboardEvent {
-                    selection: SelectionTarget::Clipboard,
-                    mime_types: vec!["text/plain".to_string()],
-                    text: Some(text),
-                    html: None,
-                    image_data: None,
-                    source_app: None,
-                };
-                return (Some(event), false);
-            }
-        }
-
-        (None, false)
-    }
-
-    async fn poll_loop(selection: SelectionTarget, sender: Sender<RawClipboardEvent>) {
-        // Seed initial clipboard hash on startup without emitting stale boot content
-        let (initial_event, _) = Self::fetch_poll_event(selection).await;
-        let mut last_hash = initial_event
-            .as_ref()
-            .and_then(Self::event_hash)
-            .unwrap_or_default();
-        let mut last_env_refresh = tokio::time::Instant::now();
-
-        loop {
-            sleep(Duration::from_millis(400)).await;
-
-            let (maybe_event, wl_paste_ok) = Self::fetch_poll_event(selection).await;
-            if wl_paste_ok {
-                last_env_refresh = tokio::time::Instant::now();
-            } else if last_env_refresh.elapsed() >= Duration::from_secs(15) {
-                clipboard_history_core::clipboard::ensure_display_environment();
-                last_env_refresh = tokio::time::Instant::now();
-            }
-
-            if let Some(event) = maybe_event {
-                let Some(current_hash) = Self::event_hash(&event) else {
-                    continue;
-                };
-
-                if current_hash != last_hash {
-                    last_hash = current_hash;
-                    if sender.send(event).await.is_err() {
-                        return;
-                    }
-                }
-            }
-        }
-    }
-
-    async fn watch_loop(selection: SelectionTarget, sender: Sender<RawClipboardEvent>) {
+    async fn watch_loop(
+        selection: SelectionTarget,
+        sender: Sender<RawClipboardEvent>,
+        fallback_notify: Option<Arc<tokio::sync::Notify>>,
+    ) {
         let is_primary = selection == SelectionTarget::Primary;
         let debounce_duration = if is_primary {
             Duration::from_millis(500)
@@ -327,7 +273,7 @@ impl WaylandWatcher {
         let mut consecutive_failures = 0;
 
         loop {
-            clipboard_history_core::clipboard::ensure_display_environment_force();
+            clipboard_history_core::clipboard::ensure_display_environment_async(true).await;
             let spawn_time = std::time::Instant::now();
             let args: Vec<&str> = if is_primary {
                 vec!["--primary", "--watch", "sh", "-c", WATCH_SCRIPT]
@@ -337,6 +283,7 @@ impl WaylandWatcher {
 
             let mut child = match Command::new("wl-paste")
                 .args(&args)
+                .envs(clipboard_history_core::clipboard::resolved_display_env())
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -486,11 +433,19 @@ impl WaylandWatcher {
                     err_msg.trim()
                 );
                 if Self::is_data_control_unsupported(&err_msg) {
+                    if is_primary {
+                        warn!(
+                            "Compositor does not support data-control watch mode for Primary selection; disabling primary polling."
+                        );
+                        return;
+                    }
                     warn!(
-                        "Compositor does not support data-control watch mode for {:?}. Falling back to active clipboard polling.",
+                        "Compositor does not support data-control watch mode for {:?}. Disabling wl-paste polling to avoid focus stealing and input lag; delegating to passive XWayland/Klipper fallback if available.",
                         selection
                     );
-                    Self::poll_loop(selection, sender).await;
+                    if let Some(ref notify) = fallback_notify {
+                        notify.notify_one();
+                    }
                     return;
                 }
 
@@ -527,6 +482,9 @@ impl ClipboardWatcher for WaylandWatcher {
 
         if which::which("wl-paste").is_err() {
             warn!("`wl-paste` binary not found in PATH. Please install wl-clipboard for Wayland support.");
+            if let Some(ref notify) = self.fallback_notify {
+                notify.notify_one();
+            }
             return Err(CoreError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 "wl-paste not found",
@@ -534,14 +492,20 @@ impl ClipboardWatcher for WaylandWatcher {
         }
 
         let clipboard_sender = sender.clone();
+        let clipboard_fallback = self.fallback_notify.clone();
         let clipboard_handle = tokio::spawn(async move {
-            Self::watch_loop(SelectionTarget::Clipboard, clipboard_sender).await;
+            Self::watch_loop(
+                SelectionTarget::Clipboard,
+                clipboard_sender,
+                clipboard_fallback,
+            )
+            .await;
         });
 
         if self.capture_primary {
             let primary_sender = sender;
             let primary_handle = tokio::spawn(async move {
-                Self::watch_loop(SelectionTarget::Primary, primary_sender).await;
+                Self::watch_loop(SelectionTarget::Primary, primary_sender, None).await;
             });
             let _ = tokio::join!(primary_handle, clipboard_handle);
         } else {
@@ -660,5 +624,55 @@ mod tests {
         assert!(!WaylandWatcher::is_data_control_unsupported(
             "Failed to connect to a Wayland compositor"
         ));
+    }
+
+    #[tokio::test]
+    async fn test_data_control_unsupported_notifies_fallback_without_polling() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ch_wl_fallback_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        let wl_paste_path = dir.join("wl-paste");
+        std::fs::write(
+            &wl_paste_path,
+            "#!/usr/bin/env sh\necho \"Compositor doesn't support the data-control protocol\" >&2\nexit 1\n",
+        )
+        .expect("write mock wl-paste");
+        std::fs::set_permissions(&wl_paste_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod wl-paste");
+
+        let prev_path = std::env::var_os("PATH");
+        let new_path = match &prev_path {
+            Some(p) => format!("{}:{}", dir.display(), p.to_string_lossy()),
+            None => dir.display().to_string(),
+        };
+        std::env::set_var("PATH", &new_path);
+
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let mut watcher = WaylandWatcher::with_fallback_notify(false, Arc::clone(&notify));
+
+        let notify_wait = notify.notified();
+        let res = tokio::time::timeout(Duration::from_secs(3), watcher.run(tx)).await;
+
+        if let Some(p) = prev_path {
+            std::env::set_var("PATH", p);
+        } else {
+            std::env::remove_var("PATH");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(res.is_ok(), "WaylandWatcher must exit cleanly instead of polling");
+        assert!(res.unwrap().is_ok());
+        tokio::time::timeout(Duration::from_millis(200), notify_wait)
+            .await
+            .expect("fallback_notify must be signaled");
     }
 }

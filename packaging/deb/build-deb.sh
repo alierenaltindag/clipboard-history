@@ -47,6 +47,56 @@ exit 0
 EOF
 chmod 755 "${BUILD_ROOT}/DEBIAN/postinst"
 
+# Pre-remove script: notify paired LAN peers before binaries are removed
+cat > "${BUILD_ROOT}/DEBIAN/prerm" << 'EOF'
+#!/bin/sh
+set -e
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+    CLI_BIN=""
+    for c in /usr/bin/clipboard-history /usr/local/bin/clipboard-history; do
+        if [ -x "$c" ]; then
+            CLI_BIN="$c"
+            break
+        fi
+    done
+    [ -z "$CLI_BIN" ] && CLI_BIN="$(command -v clipboard-history 2>/dev/null || true)"
+    if [ -n "$CLI_BIN" ]; then
+        SEEN_USERS=""
+        for uid_dir in /run/user/*; do
+            [ -d "$uid_dir" ] || continue
+            uid="${uid_dir##*/}"
+            case "$uid" in
+                ''|*[!0-9]*) continue ;;
+            esac
+            [ "$uid" -eq 0 ] && continue
+            user_name="$(id -nu "$uid" 2>/dev/null || true)"
+            [ -n "$user_name" ] || continue
+            SEEN_USERS="$SEEN_USERS $user_name "
+            if command -v runuser >/dev/null 2>&1; then
+                timeout 5 runuser -u "$user_name" -- env XDG_RUNTIME_DIR="/run/user/$uid" "$CLI_BIN" sync unpair-all >/dev/null 2>&1 || true
+            else
+                timeout 5 su -s /bin/sh "$user_name" -c "XDG_RUNTIME_DIR='/run/user/$uid' '$CLI_BIN' sync unpair-all" >/dev/null 2>&1 || true
+            fi
+        done
+        for cfg_file in /home/*/.config/clipboard-history/config.toml; do
+            [ -f "$cfg_file" ] || continue
+            home_dir="${cfg_file%/.config/clipboard-history/config.toml}"
+            user_name="${home_dir##*/}"
+            case "$SEEN_USERS" in
+                *" $user_name "*) continue ;;
+            esac
+            if command -v runuser >/dev/null 2>&1; then
+                timeout 5 runuser -u "$user_name" -- env HOME="$home_dir" "$CLI_BIN" sync unpair-all >/dev/null 2>&1 || true
+            else
+                timeout 5 su -s /bin/sh "$user_name" -c "HOME='$home_dir' '$CLI_BIN' sync unpair-all" >/dev/null 2>&1 || true
+            fi
+        done
+    fi
+fi
+exit 0
+EOF
+chmod 755 "${BUILD_ROOT}/DEBIAN/prerm"
+
 # Binaries
 cp -f "${PROJECT_ROOT}/target/release/clipboard-history" "${BUILD_ROOT}/usr/bin/"
 cp -f "${PROJECT_ROOT}/target/release/clipboard-history-daemon" "${BUILD_ROOT}/usr/bin/"
