@@ -183,7 +183,15 @@ fn t1_a1_headless_x11_ewmh_popup_properties() {
         .wait_for_visible_window(Duration::from_secs(5))
         .expect("Clipboard History window did not map");
 
-    let xprop = gui.xprop(&wid);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut xprop = gui.xprop(&wid);
+    while Instant::now() < deadline
+        && !(xprop.contains("_NET_WM_WINDOW_TYPE_UTILITY")
+            && xprop.contains("_NET_WM_STATE_SKIP_TASKBAR"))
+    {
+        thread::sleep(Duration::from_millis(25));
+        xprop = gui.xprop(&wid);
+    }
     let xwininfo = gui.xwininfo(&wid);
 
     assert!(

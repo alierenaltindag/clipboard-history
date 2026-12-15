@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.15] - 2026-12-15
+
+### Added
+- **Popup Paused Banner**: Added an in-window `Clipboard tracking is paused` banner with a one-click `Resume` button triggered whenever `GetStatus` reports paused daemon tracking.
+
+### Fixed
+- **Tray Pause & AppIndicator Visibility**: Stopped accidental tray middle-click (`secondary_activate`) from silently pausing clipboard tracking and kept `StatusNotifierItem::status` as `Active` so AppIndicator does not dim or hide the icon.
+- **GNOME X11 Focus & `_NET_ACTIVE_WINDOW` Timestamp**: Used `gdk4_x11::x11_get_server_time` with `present_with_time` and `_NET_ACTIVE_WINDOW` instead of `0` (`CURRENT_TIME`) to eliminate Mutter `Buggy client sent a _NET_ACTIVE_WINDOW message with a timestamp of 0` warnings and focus-stealing dismissals; re-applied X11 utility EWMH hints on post-present idle.
+- **Linux `pkill -x` 15-Character Limit & Systemd Race**: Replaced `pkill -x clipboard-history-{daemon,gui}` (which never matched on Linux due to 15-byte `/proc/<pid>/comm` truncation) with anchored `pkill -f` across `install.sh`, `uninstall.sh`, `daemon_ctrl.rs`, and `updater/mod.rs`; skipped/cleaned XDG autostart when `systemd --user` is active.
+- **CI Workflow & Rust 1.100 Clippy**: Resolved `clippy::needless_bool` lints and added headless X11 E2E packages and `--test-threads=1` to `.github/workflows/ci.yml`.
+
 ## [1.2.14] - 2026-12-11
 
 ### Added

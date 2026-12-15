@@ -78,11 +78,7 @@ impl ParsedSearchQuery {
             }
         }
 
-        if self.is_snippet && entry.source_app.as_deref() != Some("Snippet") {
-            return false;
-        }
-
-        true
+        !(self.is_snippet && entry.source_app.as_deref() != Some("Snippet"))
     }
 }
 

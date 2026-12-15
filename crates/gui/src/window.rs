@@ -2598,8 +2598,11 @@ impl ClipboardWindow {
         let win_focus = self.window.clone();
         let se_focus = self.search_entry.clone();
         glib::idle_add_local_once(move || {
-            if win_focus.is_visible() && find_visible_popover(&win_focus).is_none() {
-                se_focus.grab_focus();
+            if win_focus.is_visible() {
+                Self::apply_x11_popup_hints(&win_focus);
+                if find_visible_popover(&win_focus).is_none() {
+                    se_focus.grab_focus();
+                }
             }
         });
 

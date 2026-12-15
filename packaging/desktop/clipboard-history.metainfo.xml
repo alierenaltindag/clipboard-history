@@ -32,6 +32,11 @@
     <binary>clipboard-history-gui</binary>
   </provides>
   <releases>
+    <release version="1.2.15" date="2026-12-15">
+      <description>
+        <p>Prevent accidental tray icon middle-click pausing, add an interactive "Clipboard tracking is paused" banner with a Resume button in the popup UI, use real X11 server timestamps for GNOME _NET_ACTIVE_WINDOW activation, fix Linux 15-character pkill-x truncation in installer/uninstaller/updater scripts, resolve systemd vs XDG autostart race at login, and harden headless CI checks.</p>
+      </description>
+    </release>
     <release version="1.2.14" date="2026-12-11">
       <description>
         <p>Resolve CachyOS/Arch crash-restart loops and system-wide input lag (removed mlockall/SIGABRT hazard, atomic master key creation, non-blocking X11/Wayland env and focus queries, eliminated 400ms wl-paste polling and GTK RefCell panics); overhaul cross-OS LAN pairing lifecycle with live Online/Offline status tracking, immediate CH_OFFLINE notices on shutdown, persistent device names, and automatic unpair notifications upon uninstallation or package removal.</p>

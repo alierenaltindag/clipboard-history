@@ -338,11 +338,7 @@ impl WindowFocusDetector {
             }
         }
 
-        if class_lower.contains("terminal") || class_lower.contains("console") {
-            return true;
-        }
-
-        false
+        class_lower.contains("terminal") || class_lower.contains("console")
     }
 
     fn get_x11_active_window(&self) -> Option<(String, String)> {
