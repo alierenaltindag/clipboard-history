@@ -309,11 +309,7 @@ impl SyncConfig {
         let mut raw_tokens: Vec<String> = Vec::new();
         let mut clean_tokens: Vec<String> = Vec::new();
 
-        fn push_token(
-            raw_tokens: &mut Vec<String>,
-            clean_tokens: &mut Vec<String>,
-            tok: &str,
-        ) {
+        fn push_token(raw_tokens: &mut Vec<String>, clean_tokens: &mut Vec<String>, tok: &str) {
             let trimmed = tok.trim();
             if trimmed.is_empty() {
                 return;
@@ -340,8 +336,8 @@ impl SyncConfig {
         for (ip, name) in snapshot_names {
             let clean_ip = crate::sync::clean_ip_address(&ip);
             let matches_ip = clean_tokens.iter().any(|c| c == &clean_ip || c == &ip);
-            let matches_name = raw_tokens.iter().any(|r| r == &name)
-                || clean_tokens.iter().any(|c| c == &name);
+            let matches_name =
+                raw_tokens.iter().any(|r| r == &name) || clean_tokens.iter().any(|c| c == &name);
             if matches_ip || matches_name {
                 push_token(&mut raw_tokens, &mut clean_tokens, &ip);
                 push_token(&mut raw_tokens, &mut clean_tokens, &name);

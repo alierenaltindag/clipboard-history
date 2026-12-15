@@ -71,7 +71,10 @@ async fn handle_pair(socket_path: &Path, address: &str) -> bool {
             peer_address,
         }) => {
             if success {
-                println!("Paired with '{}' ({}): {}", device_name, peer_address, message);
+                println!(
+                    "Paired with '{}' ({}): {}",
+                    device_name, peer_address, message
+                );
             } else {
                 eprintln!("Pairing failed ({}): {}", peer_address, message);
             }
@@ -331,11 +334,7 @@ async fn unpair_all_offline() -> bool {
     true
 }
 
-async fn notify_peer_unpair_offline(
-    candidates: &[String],
-    my_dev: &str,
-    known_pin: &str,
-) -> bool {
+async fn notify_peer_unpair_offline(candidates: &[String], my_dev: &str, known_pin: &str) -> bool {
     let timeout = Duration::from_millis(1500);
     let mut pins: Vec<String> = Vec::new();
     if !known_pin.trim().is_empty() && !is_public_pairing_pin(known_pin) {
@@ -358,9 +357,10 @@ async fn notify_peer_unpair_offline(
                         .is_ok_and(|r| r.is_ok());
 
                 if send_ok {
-                    let read_ok = tokio::time::timeout(timeout, read_sync_message(&mut reader, pin))
-                        .await
-                        .is_ok_and(|r| r.is_ok());
+                    let read_ok =
+                        tokio::time::timeout(timeout, read_sync_message(&mut reader, pin))
+                            .await
+                            .is_ok_and(|r| r.is_ok());
                     let _ = writer.shutdown().await;
                     if read_ok {
                         return true;

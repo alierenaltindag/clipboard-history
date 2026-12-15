@@ -185,9 +185,9 @@ impl IpcClient {
     pub fn timeout_for_request(request: &IpcRequest) -> Duration {
         match request {
             IpcRequest::SendPairingRequest { .. } => Duration::from_secs(60),
-            IpcRequest::UnpairAllPeers
-            | IpcRequest::ApplyUpdate
-            | IpcRequest::CheckForUpdates => Duration::from_secs(20),
+            IpcRequest::UnpairAllPeers | IpcRequest::ApplyUpdate | IpcRequest::CheckForUpdates => {
+                Duration::from_secs(20)
+            }
             IpcRequest::TriggerSyncScan | IpcRequest::PerformOcr { .. } => Duration::from_secs(10),
             _ => Duration::from_millis(3000),
         }
@@ -277,7 +277,8 @@ impl IpcClient {
         };
 
         let cached_token = Self::get_auth_token_at(token_path);
-        let outcome = match Self::execute_on_stream(stream, request, cached_token.as_deref()).await {
+        let outcome = match Self::execute_on_stream(stream, request, cached_token.as_deref()).await
+        {
             Ok(out) => out,
             Err(_) if used_preconnected && Self::is_safe_to_retry_on_io_error(request) => {
                 // Preconnected stream may have gone stale (e.g. daemon restarted); open a fresh stream once.

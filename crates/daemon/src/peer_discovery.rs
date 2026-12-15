@@ -90,7 +90,8 @@ impl PeerTracker {
                 continue;
             }
             let (_, port_opt) = split_host_and_port(&peer.address);
-            let is_listening = port_opt.is_some_and(|p| p == 54123 || p == 54124 || (p > 0 && p < 32768));
+            let is_listening =
+                port_opt.is_some_and(|p| p == 54123 || p == 54124 || (p > 0 && p < 32768));
             let replace = match by_ip.get(&clean) {
                 None => true,
                 Some((_, _, prev_seen, prev_listening)) => {
@@ -266,7 +267,9 @@ enum DiscoveryKind {
     Offline,
 }
 
-fn parse_discovery_packet(raw: &str) -> Option<(DiscoveryKind, String, Option<u16>, Option<String>)> {
+fn parse_discovery_packet(
+    raw: &str,
+) -> Option<(DiscoveryKind, String, Option<u16>, Option<String>)> {
     let trimmed = raw.trim();
     let (kind, is_v2, rest) = if let Some(r) = trimmed.strip_prefix("CH_BEACON:v2:") {
         (DiscoveryKind::Beacon, true, r)
@@ -310,7 +313,10 @@ pub async fn send_offline_beacon(device_name: &str, listen_port: u16, peer_addre
     };
     let _ = sock.set_broadcast(true);
     let instance_id: u64 = rand::random();
-    let payload = format!("CH_OFFLINE:v2:{}:{}:{}", device_name, listen_port, instance_id);
+    let payload = format!(
+        "CH_OFFLINE:v2:{}:{}:{}",
+        device_name, listen_port, instance_id
+    );
     let mut targets = get_broadcast_addresses(listen_port);
     for peer in peer_addresses {
         let (host, port_opt) = split_host_and_port(peer);

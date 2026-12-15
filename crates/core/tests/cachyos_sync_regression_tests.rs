@@ -315,13 +315,19 @@ fn regression_sync_config_purge_peer_forward_and_reverse() {
     assert!(removed.contains(&"192.168.1.50".to_string()));
     assert!(!cfg.trusted_peers.iter().any(|p| p == "192.168.1.50"));
     assert!(!cfg.trusted_peers.iter().any(|p| p == "cachyos-laptop"));
-    assert!(cfg.peer_addresses.iter().all(|a| !a.contains("192.168.1.50")));
+    assert!(cfg
+        .peer_addresses
+        .iter()
+        .all(|a| !a.contains("192.168.1.50")));
     assert!(!cfg.peer_pins.contains_key("192.168.1.50"));
     assert!(!cfg.peer_pins.contains_key("cachyos-laptop"));
     assert!(cfg.name_for_peer("192.168.1.50").is_none());
 
     assert!(cfg.is_peer_trusted("192.168.1.60:54123", "fedora-box"));
-    assert_eq!(cfg.name_for_peer("192.168.1.60").as_deref(), Some("fedora-box"));
+    assert_eq!(
+        cfg.name_for_peer("192.168.1.60").as_deref(),
+        Some("fedora-box")
+    );
 
     // Reverse purge by device_name must resolve and remove IP, peer_addresses, peer_pins, peer_names
     cfg.purge_peer(&["fedora-box".to_string()]);
@@ -399,10 +405,21 @@ fn regression_public_pin_and_virtual_interface_filters() {
     assert!(!is_public_pairing_pin("123456"));
     assert!(!is_public_pairing_pin("654321"));
 
-    for virt in ["docker0", "br-1a2b3c", "virbr0", "tailscale0", "wg0", "tun0"] {
+    for virt in [
+        "docker0",
+        "br-1a2b3c",
+        "virbr0",
+        "tailscale0",
+        "wg0",
+        "tun0",
+    ] {
         assert!(is_virtual_interface(virt), "{} should be virtual", virt);
     }
     for phys in ["wlan0", "enp3s0", "eth0", "wlp2s0"] {
-        assert!(!is_virtual_interface(phys), "{} should not be virtual", phys);
+        assert!(
+            !is_virtual_interface(phys),
+            "{} should not be virtual",
+            phys
+        );
     }
 }

@@ -727,7 +727,10 @@ impl DaemonServer {
                                     encryption_enabled: enc_enabled,
                                     max_entries,
                                     echo_tracker: echo_tracker_clone.clone(),
-                                    cleanup: Some((Arc::clone(&cfg_arc_scan), tracker_scan.clone())),
+                                    cleanup: Some((
+                                        Arc::clone(&cfg_arc_scan),
+                                        tracker_scan.clone(),
+                                    )),
                                 },
                             )
                             .await;
@@ -766,7 +769,8 @@ impl DaemonServer {
                     let (matching_addrs, matching_names) =
                         peer_tracker.find_aliases(&peer_identifier).await;
 
-                    let mut identifiers = Vec::with_capacity(1 + matching_addrs.len() + matching_names.len());
+                    let mut identifiers =
+                        Vec::with_capacity(1 + matching_addrs.len() + matching_names.len());
                     identifiers.push(peer_identifier.clone());
                     identifiers.extend(matching_addrs.iter().cloned());
                     identifiers.extend(matching_names.iter().cloned());
@@ -872,7 +876,9 @@ impl DaemonServer {
                                 return;
                             };
                             let pin = cfg.sync.pin_for_peer(raw_addr, name_hint);
-                            let entry = by_key.entry(key).or_insert_with(|| (Vec::new(), pin.clone()));
+                            let entry = by_key
+                                .entry(key)
+                                .or_insert_with(|| (Vec::new(), pin.clone()));
                             if clipboard_history_core::sync::is_public_pairing_pin(&entry.1)
                                 && !clipboard_history_core::sync::is_public_pairing_pin(&pin)
                             {
@@ -1625,20 +1631,16 @@ async fn notify_peer_unpair(
                 let unpair_req = SyncMessage::UnpairRequest {
                     origin_device: my_dev.to_string(),
                 };
-                let send_ok = tokio::time::timeout(
-                    timeout,
-                    send_sync_message(&mut writer, pin, &unpair_req),
-                )
-                .await
-                .is_ok_and(|r| r.is_ok());
+                let send_ok =
+                    tokio::time::timeout(timeout, send_sync_message(&mut writer, pin, &unpair_req))
+                        .await
+                        .is_ok_and(|r| r.is_ok());
 
                 if send_ok {
-                    let read_ok = tokio::time::timeout(
-                        timeout,
-                        read_sync_message(&mut reader, pin),
-                    )
-                    .await
-                    .is_ok_and(|r| r.is_ok());
+                    let read_ok =
+                        tokio::time::timeout(timeout, read_sync_message(&mut reader, pin))
+                            .await
+                            .is_ok_and(|r| r.is_ok());
                     let _ = writer.shutdown().await;
                     if read_ok {
                         return true;

@@ -669,7 +669,10 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
 
-        assert!(res.is_ok(), "WaylandWatcher must exit cleanly instead of polling");
+        assert!(
+            res.is_ok(),
+            "WaylandWatcher must exit cleanly instead of polling"
+        );
         assert!(res.unwrap().is_ok());
         tokio::time::timeout(Duration::from_millis(200), notify_wait)
             .await

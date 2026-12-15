@@ -262,8 +262,8 @@ fn ensure_display_environment_inner(force: bool, mutate_process_env: bool) {
 
     let mut wayland_valid = resolved_env_var("WAYLAND_DISPLAY")
         .is_some_and(|disp| is_wayland_socket_active(runtime_dir.as_deref(), &disp));
-    let mut x11_valid = resolved_env_var("DISPLAY")
-        .is_some_and(|disp| is_x11_socket_active(x11_dir, &disp));
+    let mut x11_valid =
+        resolved_env_var("DISPLAY").is_some_and(|disp| is_x11_socket_active(x11_dir, &disp));
 
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -283,8 +283,8 @@ fn ensure_display_environment_inner(force: bool, mutate_process_env: bool) {
         .as_deref()
         .is_some_and(|dir| dir.join("systemd").exists() || dir.join("bus").exists());
 
-    let need_systemd_import = has_user_systemd_bus
-        && (!wayland_valid || !x11_valid || (force && desktop_missing));
+    let need_systemd_import =
+        has_user_systemd_bus && (!wayland_valid || !x11_valid || (force && desktop_missing));
 
     // Query systemd user environment FIRST so multi-socket CachyOS/SDDM sessions
     // (e.g., greeter wayland-0 vs active user wayland-1) honor the compositor's socket.

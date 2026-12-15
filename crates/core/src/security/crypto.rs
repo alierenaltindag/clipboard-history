@@ -127,7 +127,9 @@ impl CryptoEngine {
 
         match link_res {
             Ok(()) => Ok(Self::new_from_key(*key_bytes)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Self::read_existing_key(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                Self::read_existing_key(path)
+            }
             Err(_) => {
                 // Fallback if hard_link is unsupported on the underlying filesystem
                 #[cfg(unix)]
@@ -334,7 +336,9 @@ mod tests {
         let handles: Vec<_> = (0..8)
             .map(|_| {
                 let p = key_path.clone();
-                std::thread::spawn(move || CryptoEngine::load_or_create(&p).expect("load_or_create"))
+                std::thread::spawn(move || {
+                    CryptoEngine::load_or_create(&p).expect("load_or_create")
+                })
             })
             .collect();
 

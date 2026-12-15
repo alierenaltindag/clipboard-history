@@ -429,7 +429,7 @@ pub async fn restart_daemon_service() -> Result<()> {
             .args([
                 "-c",
                 &format!(
-                    "pkill -x clipboard-history-daemon || true; sleep 0.2; exec '{}' >/dev/null 2>&1 &",
+                    "pkill -f '^([^[:space:]]*/)?[c]lipboard-history-daemon([[:space:]]|$)' || true; sleep 0.3; exec '{}' >/dev/null 2>&1 &",
                     daemon_bin.display()
                 ),
             ])

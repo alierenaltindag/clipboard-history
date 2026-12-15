@@ -411,9 +411,11 @@ impl WindowFocusDetector {
         }
 
         // Fallback using xdotool if available
-        if let Some(output) =
-            Self::run_command_with_timeout("xdotool", &["getactivewindow"], Duration::from_millis(250))
-        {
+        if let Some(output) = Self::run_command_with_timeout(
+            "xdotool",
+            &["getactivewindow"],
+            Duration::from_millis(250),
+        ) {
             if output.status.success() {
                 let win_id = String::from_utf8_lossy(&output.stdout).trim().to_string();
                 if !win_id.is_empty() {

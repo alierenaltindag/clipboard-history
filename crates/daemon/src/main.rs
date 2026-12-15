@@ -82,7 +82,8 @@ fn acquire_instance_lock(lock_path: &std::path::Path) -> std::io::Result<Option<
         Ok(Some(file))
     } else {
         let err = std::io::Error::last_os_error();
-        if err.kind() == std::io::ErrorKind::WouldBlock || err.raw_os_error() == Some(libc::EAGAIN) {
+        if err.kind() == std::io::ErrorKind::WouldBlock || err.raw_os_error() == Some(libc::EAGAIN)
+        {
             Ok(None)
         } else {
             Err(err)
@@ -120,7 +121,11 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(0);
         }
         Err(e) => {
-            error!("Failed to acquire daemon instance lock {}: {}", lock_path.display(), e);
+            error!(
+                "Failed to acquire daemon instance lock {}: {}",
+                lock_path.display(),
+                e
+            );
             return Err(Box::new(e));
         }
     };
@@ -1386,8 +1391,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 })
                 .await;
         } else if let Some(image_bytes) = event.image_data {
-            let plain_hash = precomputed_img_hash
-                .unwrap_or_else(|| BlobStore::compute_hash(&image_bytes));
+            let plain_hash =
+                precomputed_img_hash.unwrap_or_else(|| BlobStore::compute_hash(&image_bytes));
             record_recent_capture(&mut recent_captures, plain_hash.clone());
 
             let blob_store_clone = blob_store.clone();

@@ -53,8 +53,8 @@ fi
 rm -f "${AUTOSTART_DIR}/clipboard-history-autostart.desktop"
 
 # Ensure all processes are stopped cleanly without killing the uninstaller itself
-pkill -x "clipboard-history-daemon" 2>/dev/null || true
-pkill -x "clipboard-history-gui" 2>/dev/null || true
+pkill -f '^([^[:space:]]*/)?[c]lipboard-history-daemon([[:space:]]|$)' 2>/dev/null || true
+pkill -f '^([^[:space:]]*/)?[c]lipboard-history-gui([[:space:]]|$)' 2>/dev/null || true
 rm -f "/run/user/${UID}/clipboard-history.sock" "/run/user/${UID}/clipboard-history.token" "/run/user/${UID}/clipboard-history.lock" 2>/dev/null || true
 rm -f "${HOME}/.config/environment.d/clipboard-history.conf"
 

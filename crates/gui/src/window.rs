@@ -164,6 +164,7 @@ pub struct ClipboardWindow {
     focus_dismiss: Rc<RefCell<FocusDismissController>>,
     dismiss_timer: Rc<RefCell<Option<glib::SourceId>>>,
     refresh_in_flight: Rc<Cell<bool>>,
+    paused_banner: GtkBox,
 }
 
 #[cfg(feature = "gtk")]
@@ -373,6 +374,32 @@ impl ClipboardWindow {
         });
 
         main_box.append(&update_banner);
+
+        // Paused monitoring banner (shown whenever daemon clipboard tracking is paused)
+        let paused_banner = GtkBox::new(Orientation::Horizontal, 8);
+        paused_banner.add_css_class("update-banner");
+        paused_banner.set_margin_start(10);
+        paused_banner.set_margin_end(10);
+        paused_banner.set_margin_top(4);
+        paused_banner.set_margin_bottom(4);
+        paused_banner.set_valign(gtk4::Align::Center);
+        paused_banner.set_visible(false);
+
+        let paused_icon = gtk4::Image::from_icon_name("media-playback-pause-symbolic");
+        paused_icon.set_pixel_size(16);
+        paused_banner.append(&paused_icon);
+
+        let paused_label = Label::new(Some("Clipboard tracking is paused"));
+        paused_label.set_hexpand(true);
+        paused_label.set_xalign(0.0);
+        paused_banner.append(&paused_label);
+
+        let resume_btn = Button::with_label("Resume");
+        resume_btn.add_css_class("suggested-action");
+        resume_btn.add_css_class("small-button");
+        paused_banner.append(&resume_btn);
+
+        main_box.append(&paused_banner);
 
         // Check if an update is available in background when auto-check is enabled
         let banner_show = update_banner.clone();
@@ -2092,6 +2119,32 @@ impl ClipboardWindow {
             }
         });
 
+        let pb_btn = paused_banner.clone();
+        let pb_entries = Rc::clone(&entries);
+        let pb_conn = Rc::clone(&daemon_connected);
+        let pb_render = Rc::clone(&filter_and_render);
+        let pb_in_flight = Rc::clone(&refresh_in_flight);
+        resume_btn.connect_clicked(move |btn| {
+            btn.set_sensitive(false);
+            let b_ref = btn.clone();
+            let banner_ref = pb_btn.clone();
+            let e_ref = Rc::clone(&pb_entries);
+            let c_ref = Rc::clone(&pb_conn);
+            let r_ref = Rc::clone(&pb_render);
+            let fl_ref = Rc::clone(&pb_in_flight);
+            glib::MainContext::default().spawn_local(async move {
+                if let Ok(client) = IpcClient::connect().await {
+                    if let Ok(IpcResponse::Success) =
+                        client.send(&IpcRequest::SetPause { paused: false }).await
+                    {
+                        banner_ref.set_visible(false);
+                        Self::refresh_entries_internal(e_ref, c_ref, r_ref, fl_ref, false);
+                    }
+                }
+                b_ref.set_sensitive(true);
+            });
+        });
+
         Self {
             window,
             config,
@@ -2108,6 +2161,7 @@ impl ClipboardWindow {
             focus_dismiss,
             dismiss_timer,
             refresh_in_flight,
+            paused_banner,
         }
     }
 
@@ -2491,11 +2545,22 @@ impl ClipboardWindow {
             mon_h
         );
 
-        // Refresh runtime config from daemon so stale startup config never overrides daemon state
+        // Refresh runtime config & pause status from daemon so UI reflects live state
         let cfg_refresh = Rc::clone(&self.config);
+        let paused_banner_ref = self.paused_banner.clone();
         glib::MainContext::default().spawn_local(async move {
-            let fresh_cfg = Self::fetch_latest_config().await;
-            *cfg_refresh.borrow_mut() = fresh_cfg;
+            if let Ok(client) = IpcClient::connect().await {
+                if let Ok(IpcResponse::Config(cfg)) = client.send(&IpcRequest::GetConfig).await {
+                    *cfg_refresh.borrow_mut() = *cfg;
+                }
+                let is_paused = matches!(
+                    client.send(&IpcRequest::GetStatus).await,
+                    Ok(IpcResponse::Status(status)) if status.is_paused
+                );
+                paused_banner_ref.set_visible(is_paused);
+            } else {
+                paused_banner_ref.set_visible(false);
+            }
         });
 
         // Fetch latest entries via IPC (auto-starting daemon if offline)
@@ -2519,8 +2584,13 @@ impl ClipboardWindow {
             action,
         );
 
-        // Present once, then re-apply X11 hints and focus SearchEntry
-        self.window.present();
+        // Present once (with real X11 server timestamp when available), then apply hints & focus SearchEntry
+        let x11_time = Self::get_x11_server_time(&self.window);
+        if x11_time > 0 {
+            self.window.present_with_time(x11_time);
+        } else {
+            self.window.present();
+        }
         Self::apply_x11_popup_hints(&self.window);
         Self::force_activate_window(&self.window);
         self.search_entry.grab_focus();
@@ -2547,11 +2617,22 @@ impl ClipboardWindow {
         }
     }
 
+    fn get_x11_server_time(win: &Window) -> u32 {
+        let Some(surface) = win.surface() else {
+            return 0;
+        };
+        let Some(x11_surf) = surface.downcast_ref::<gdk4_x11::X11Surface>() else {
+            return 0;
+        };
+        gdk4_x11::x11_get_server_time(x11_surf)
+    }
+
     /// Raises and activates window cleanly on X11; Wayland activation is handled via `window.present()` + `startup_id`.
     pub fn force_activate_window(win: &Window) {
         let Some(xid) = Self::get_window_xid(win) else {
             return;
         };
+        let server_time = Self::get_x11_server_time(win);
 
         if let Ok((conn, screen_num)) = x11rb::connect(None) {
             use x11rb::connection::Connection;
@@ -2569,28 +2650,30 @@ impl ClipboardWindow {
                 conn.configure_window(xid, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
             let _ = conn.map_window(xid);
 
-            if let Ok(net_active_cookie) = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW") {
-                if let Ok(net_active_atom) = net_active_cookie.reply() {
-                    let client_msg = ClientMessageEvent {
-                        response_type: CLIENT_MESSAGE_EVENT,
-                        format: 32,
-                        sequence: 0,
-                        window: xid,
-                        type_: net_active_atom.atom,
-                        data: ClientMessageData::from([
-                            2u32, // source: pager/user direct
-                            x11rb::CURRENT_TIME,
-                            0u32,
-                            0u32,
-                            0u32,
-                        ]),
-                    };
-                    let _ = conn.send_event(
-                        false,
-                        root,
-                        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-                        client_msg,
-                    );
+            if server_time > 0 {
+                if let Ok(net_active_cookie) = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW") {
+                    if let Ok(net_active_atom) = net_active_cookie.reply() {
+                        let client_msg = ClientMessageEvent {
+                            response_type: CLIENT_MESSAGE_EVENT,
+                            format: 32,
+                            sequence: 0,
+                            window: xid,
+                            type_: net_active_atom.atom,
+                            data: ClientMessageData::from([
+                                2u32, // source: pager/user direct
+                                server_time,
+                                0u32,
+                                0u32,
+                                0u32,
+                            ]),
+                        };
+                        let _ = conn.send_event(
+                            false,
+                            root,
+                            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                            client_msg,
+                        );
+                    }
                 }
             }
             let _ = conn.flush();

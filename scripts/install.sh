@@ -230,25 +230,28 @@ mkdir -p "${SYSTEMD_USER_DIR}" "${AUTOSTART_DIR}"
 # Tier 1: Systemd User Service Unit
 cp -f "${PROJECT_ROOT}/packaging/systemd/clipboard-history.service" "${SYSTEMD_USER_DIR}/"
 
-# Tier 2: Universal XDG Desktop Autostart (with X-systemd-skip=true)
-cp -f "${PROJECT_ROOT}/packaging/desktop/clipboard-history-autostart.desktop" "${AUTOSTART_DIR}/"
-
 if command -v systemctl >/dev/null 2>&1 && systemctl --user list-units >/dev/null 2>&1; then
+    # Avoid gnome-session / DE XDG autostart racing systemd user service on login
+    rm -f "${AUTOSTART_DIR}/clipboard-history-autostart.desktop"
     systemctl --user import-environment WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_RUNTIME_DIR HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK KDE_SESSION_VERSION XDG_SESSION_DESKTOP XAUTHORITY DBUS_SESSION_BUS_ADDRESS YDOTOOL_SOCKET 2>/dev/null || true
     if command -v dbus-update-activation-environment >/dev/null 2>&1; then
         dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_RUNTIME_DIR HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK KDE_SESSION_VERSION XDG_SESSION_DESKTOP XAUTHORITY DBUS_SESSION_BUS_ADDRESS YDOTOOL_SOCKET 2>/dev/null || true
     fi
+    pkill -f '^([^[:space:]]*/)?[c]lipboard-history-daemon([[:space:]]|$)' 2>/dev/null || true
+    sleep 0.3
     systemctl --user daemon-reload
     systemctl --user reset-failed clipboard-history.service 2>/dev/null || true
     systemctl --user enable clipboard-history.service 2>/dev/null || true
     systemctl --user restart clipboard-history.service 2>/dev/null || true
     success "Systemd user service enabled and started."
 else
+    # Tier 2: Universal XDG Desktop Autostart (only when systemd --user is unavailable)
+    cp -f "${PROJECT_ROOT}/packaging/desktop/clipboard-history-autostart.desktop" "${AUTOSTART_DIR}/"
     info "Non-systemd or container session detected; XDG desktop autostart is active."
 fi
 
 # Terminate any running GUI instance gracefully so newly installed GUI is loaded
-pkill -x clipboard-history-gui 2>/dev/null || true
+pkill -f '^([^[:space:]]*/)?[c]lipboard-history-gui([[:space:]]|$)' 2>/dev/null || true
 
 # 9. Auto-configure Global Hotkey (Super+C) for GNOME (strictly when running GNOME)
 GSETTINGS_BIN="/usr/bin/gsettings"

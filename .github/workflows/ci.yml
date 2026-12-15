@@ -47,7 +47,13 @@ jobs:
       - name: Install System Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev libx11-dev libxtst-dev pkg-config
+          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev libx11-dev libxtst-dev pkg-config xvfb xdotool x11-utils dbus-x11 desktop-file-utils
 
-      - name: Run Test Suite
-        run: cargo test --workspace --all-targets --verbose
+      - name: Build Workspace Binaries
+        run: cargo build --workspace --bins
+
+      - name: Run Core, Daemon, and GUI Test Suites
+        run: cargo test -p clipboard-history-core -p clipboard-history-daemon -p clipboard-history-gui --all-targets --verbose
+
+      - name: Run CLI Integration & Headless E2E Tests
+        run: cargo test -p clipboard-history-cli --all-targets --verbose -- --test-threads=1

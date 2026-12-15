@@ -112,11 +112,7 @@ impl StatusNotifierItem {
 
     #[zbus(property)]
     fn status(&self) -> &str {
-        if self.is_paused.load(Ordering::Relaxed) {
-            "Passive"
-        } else {
-            "Active"
-        }
+        "Active"
     }
 
     #[zbus(property)]
@@ -213,15 +209,10 @@ impl StatusNotifierItem {
         spawn_and_reap(bin, &["toggle"]);
     }
 
-    /// Secondary click (middle-click) toggles Pause / Resume tracking
+    /// Secondary click (middle-click) intentionally does not pause monitoring silently;
+    /// use the tray menu "Pause Monitoring" item or CLI instead.
     async fn secondary_activate(&self, _x: i32, _y: i32) {
-        let currently_paused = self.is_paused.load(Ordering::Relaxed);
-        let new_state = !currently_paused;
-        self.is_paused.store(new_state, Ordering::Relaxed);
-        info!(
-            "Tray icon secondary activate: pause state toggled to {}",
-            new_state
-        );
+        debug!("Tray icon secondary activate ignored; use tray menu to toggle pause/resume");
     }
 
     /// Right-click context menu action (menu is provided by DBusMenu at /MenuBar)

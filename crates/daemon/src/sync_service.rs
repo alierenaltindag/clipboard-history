@@ -515,12 +515,7 @@ pub async fn perform_mutual_history_sync_tracked(
                         "Peer '{}' ({}) reported not paired during mutual sync; purging local pairing.",
                         peer_dev, peer_address
                     );
-                    purge_local_peer(
-                        cfg_arc,
-                        tracker,
-                        &[peer_address.to_string(), peer_dev],
-                    )
-                    .await;
+                    purge_local_peer(cfg_arc, tracker, &[peer_address.to_string(), peer_dev]).await;
                 }
             }
             return false;

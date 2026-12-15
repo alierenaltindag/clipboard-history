@@ -182,7 +182,10 @@ async fn stop_daemon(socket_path: &Path) {
     }
 
     let _ = Command::new("pkill")
-        .args(["-x", "clipboard-history-daemon"])
+        .args([
+            "-f",
+            "^([^[:space:]]*/)?[c]lipboard-history-daemon([[:space:]]|$)",
+        ])
         .status();
 
     if socket_path.exists() {

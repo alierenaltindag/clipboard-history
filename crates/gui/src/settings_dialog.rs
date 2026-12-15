@@ -749,8 +749,7 @@ impl SettingsDialog {
         // Query discovered & paired peers from daemon with manual scan and pairing support
         let refresh_peers_cell: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
         let render_manual_peers: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
-        let pairing_in_flight: Rc<RefCell<HashSet<String>>> =
-            Rc::new(RefCell::new(HashSet::new()));
+        let pairing_in_flight: Rc<RefCell<HashSet<String>>> = Rc::new(RefCell::new(HashSet::new()));
         let cfg_for_refresh = Rc::clone(&cfg_cell);
         let refresh_peers: Rc<dyn Fn()> = {
             let peers_box = peers_box.clone();

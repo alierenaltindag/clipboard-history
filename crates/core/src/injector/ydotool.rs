@@ -104,9 +104,7 @@ mod tests {
 
         let regular_file = dir.path().join("stale.ydotool_socket");
         std::fs::write(&regular_file, b"").expect("write stale file");
-        assert!(!YdotoolInjector::has_live_ydotoold_socket_at(
-            &regular_file
-        ));
+        assert!(!YdotoolInjector::has_live_ydotoold_socket_at(&regular_file));
 
         let live_sock = dir.path().join("live.ydotool_socket");
         let _listener =
